@@ -1,0 +1,648 @@
+import cv2
+import time
+import asyncio
+from datetime import datetime, timedelta
+from typing import List, Optional, Dict, Any
+from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, JSONResponse
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+import numpy as np
+
+from database import engine, get_db, Base
+from models import (
+    Building, Floor, Location, LocationAdjacency,
+    Robot, RobotSettings, Mission, MissionTrack,
+    Detection, ControlSession
+)
+from detector import VisionDetector
+from navigation import CampusNavigator
+
+# Initialize FastAPI app
+app = FastAPI(
+    title="Vision Tracking Robot Car (VTRC) Backend",
+    description="REST & Streaming Backend for Autonomous Robot Car & Mobile Camera Obstacle Detection",
+    version="2.0.0"
+)
+
+# Enable CORS for Flutter mobile app and web clients
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Initialize Vision Detector (High-Speed CPU ONNX Runtime)
+detector = VisionDetector(model_name="yolov8n.onnx")
+
+# Global camera and video capture state
+camera_source = 0  # Default webcam or phone IP Webcam URL: e.g. "http://192.168.1.50:8080/video"
+cap = None
+latest_frame = None
+latest_detection_summary = {
+    "total_obstacles": 0,
+    "primary": None,
+    "safety_status": "CLEAR",
+    "closest_distance_m": None,
+    "recommended_action": "FORWARD",
+    "instruction": "Path is clear. Move Forward.",
+    "voice_text": "Path clear. Move forward.",
+    "arrow": "^ FORWARD ^"
+}
+
+# --- Pydantic Request/Response Schemas ---
+class LocationCreate(BaseModel):
+    name: str
+    floor_id: int
+    location_type: str  # LAB, OFFICE, ROOM, STAIRS, GATE
+    adjacent_rooms: List[int] = []
+    adjacent_landmarks: List[int] = []
+
+class MoveCommand(BaseModel):
+    robot_id: int
+    direction: str  # FORWARD, BACKWARD, LEFT, RIGHT, STOP
+    speed: Optional[float] = 0.60
+
+class EmergencyStopRequest(BaseModel):
+    robot_id: int
+    session_id: Optional[int] = None
+    reason: Optional[str] = "Manual Trigger"
+
+class MissionStartRequest(BaseModel):
+    robot_id: int
+    pickup_location_id: int
+    drop_location_id: int
+    mode: str = "AUTO"
+
+class MissionCompleteRequest(BaseModel):
+    status: str = "SUCCESS"  # SUCCESS or STOPPED
+    abort_reason: Optional[str] = None
+
+class SettingsUpdateRequest(BaseModel):
+    max_speed_mps: Optional[float] = None
+    object_detection_enabled: Optional[bool] = None
+    detection_model: Optional[str] = None
+    obstacle_avoidance_enabled: Optional[bool] = None
+    door_label_reading_enabled: Optional[bool] = None
+
+class CameraSourceConfig(BaseModel):
+    source: str  # "0", "1", or "http://<ip>:8080/video"
+
+# --- Database Seeder Utility ---
+@app.on_event("startup")
+def startup_db_check():
+    # Ensure tables exist
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception as e:
+        print(f"[Startup] DB Warning: {e}")
+
+    # Seed initial test data if empty
+    from database import SessionLocal
+    db = SessionLocal()
+    try:
+        if db.query(Building).count() == 0:
+            print("[Startup] Seeding initial Academic Complex data...")
+            bldg = Building(name="Academic Complex")
+            db.add(bldg)
+            db.commit()
+
+            flr = Floor(building_id=bldg.building_id, floor_number=0, name="Ground Floor")
+            db.add(flr)
+            db.commit()
+
+            # Locations
+            loc_data = [
+                ("Lab 7 (Docking Bay)", "LAB"),
+                ("Lab 6", "LAB"),
+                ("Lab 5", "LAB"),
+                ("Lab 4", "LAB"),
+                ("Lab 3", "LAB"),
+                ("Lab 1", "LAB"),
+                ("Lab 2", "LAB"),
+                ("Admin", "OFFICE"),
+                ("Reception", "OFFICE"),
+                ("Server's Office", "OFFICE"),
+                ("Mosque", "ROOM"),
+                ("Main Corridor", "PATH")
+            ]
+            loc_map = {}
+            for name, ltype in loc_data:
+                l = Location(floor_id=flr.floor_id, name=name, location_type=ltype)
+                db.add(l)
+                db.commit()
+                loc_map[name] = l.location_id
+
+            # Adjacencies (Corridor Graph)
+            adjacencies = [
+                (loc_map["Lab 7 (Docking Bay)"], loc_map["Lab 6"], "ROOM"),
+                (loc_map["Lab 6"], loc_map["Lab 5"], "ROOM"),
+                (loc_map["Lab 5"], loc_map["Lab 4"], "ROOM"),
+                (loc_map["Lab 4"], loc_map["Lab 3"], "ROOM"),
+                (loc_map["Lab 3"], loc_map["Admin"], "ROOM"),
+                (loc_map["Admin"], loc_map["Reception"], "ROOM"),
+                (loc_map["Lab 1"], loc_map["Lab 2"], "ROOM"),
+                (loc_map["Lab 1"], loc_map["Server's Office"], "ROOM"),
+                (loc_map["Lab 6"], loc_map["Main Corridor"], "PATH"),
+                (loc_map["Lab 5"], loc_map["Main Corridor"], "PATH"),
+                (loc_map["Lab 3"], loc_map["Main Corridor"], "PATH"),
+            ]
+            for a, b, atype in adjacencies:
+                db.add(LocationAdjacency(location_id=a, adjacent_location_id=b, adjacency_type=atype))
+                db.add(LocationAdjacency(location_id=b, adjacent_location_id=a, adjacency_type=atype))
+            db.commit()
+
+            # Robots
+            r1 = Robot(name="VisionBot Alpha", device_address="192.168.1.101", hardware="ESP32-CAM", firmware_version="2.4.1", status="AVAILABLE", battery_pct=82, current_location_id=loc_map["Lab 7 (Docking Bay)"])
+            r2 = Robot(name="VisionBot Beta", device_address="192.168.1.102", hardware="ESP32-CAM", firmware_version="2.4.1", status="AVAILABLE", battery_pct=67, current_location_id=loc_map["Lab 1"])
+            r3 = Robot(name="VisionBot Gamma", device_address="192.168.1.103", hardware="ESP32-CAM", firmware_version="2.4.1", status="BUSY", battery_pct=54)
+            r4 = Robot(name="VisionBot Delta", device_address="192.168.1.104", hardware="ESP32-CAM", firmware_version="2.4.1", status="OFFLINE", battery_pct=15)
+            db.add_all([r1, r2, r3, r4])
+            db.commit()
+
+            # Settings
+            for r in [r1, r2, r3, r4]:
+                s = RobotSettings(
+                    robot_id=r.robot_id,
+                    max_speed_mps=1.20,
+                    object_detection_enabled=True,
+                    detection_model="YOLOv8",
+                    obstacle_avoidance_enabled=True,
+                    door_label_reading_enabled=True
+                )
+                db.add(s)
+            db.commit()
+            print("[Startup] Seeding completed.")
+    except Exception as err:
+        print(f"[Startup] Seeding bypassed: {err}")
+    finally:
+        db.close()
+
+# --- Screen 01 & 02: Fleet Selection ---
+@app.get("/api/robots")
+def get_robots(db: Session = Depends(get_db)):
+    # Auto-reconcile: If a robot is marked BUSY but has no active mission, return it to AVAILABLE
+    try:
+        active_robot_ids = [m.robot_id for m in db.query(Mission).filter(Mission.status == "IN_MISSION").all()]
+        for r in db.query(Robot).filter(Robot.status == "BUSY").all():
+            if r.robot_id not in active_robot_ids:
+                r.status = "AVAILABLE"
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    robots = db.query(Robot).all()
+    result = []
+    for r in robots:
+        loc_name = r.current_location.name if r.current_location else "In Transit"
+        result.append({
+            "robot_id": r.robot_id,
+            "name": r.name,
+            "device_address": r.device_address,
+            "hardware": r.hardware,
+            "firmware_version": r.firmware_version,
+            "status": r.status,
+            "battery_pct": r.battery_pct,
+            "current_location_id": r.current_location_id,
+            "current_location_name": loc_name
+        })
+    return result
+
+@app.post("/api/robots/{robot_id}/release")
+def release_robot(robot_id: int, db: Session = Depends(get_db)):
+    robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
+    if not robot:
+        raise HTTPException(status_code=404, detail="Robot not found")
+    robot.status = "AVAILABLE"
+    # Complete/cancel any hanging active missions for this robot
+    hanging = db.query(Mission).filter(Mission.robot_id == robot_id, Mission.status == "IN_MISSION").all()
+    for hm in hanging:
+        hm.status = "CANCELLED"
+        hm.completed_at = datetime.utcnow()
+    db.commit()
+    return {"status": "RELEASED", "robot_id": robot_id}
+
+@app.get("/api/robots/{robot_id}")
+def get_robot_details(robot_id: int, db: Session = Depends(get_db)):
+    robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
+    if not robot:
+        raise HTTPException(status_code=404, detail="Robot not found")
+    settings = db.query(RobotSettings).filter(RobotSettings.robot_id == robot_id).first()
+    return {
+        "robot_id": robot.robot_id,
+        "name": robot.name,
+        "status": robot.status,
+        "battery_pct": robot.battery_pct,
+        "hardware": robot.hardware,
+        "firmware_version": robot.firmware_version,
+        "location": robot.current_location.name if robot.current_location else "Unknown",
+        "settings": {
+            "max_speed_mps": float(settings.max_speed_mps) if settings else 1.20,
+            "object_detection_enabled": settings.object_detection_enabled if settings else True,
+            "detection_model": settings.detection_model if settings else "YOLOv8",
+            "obstacle_avoidance_enabled": settings.obstacle_avoidance_enabled if settings else True,
+            "door_label_reading_enabled": settings.door_label_reading_enabled if settings else True
+        } if settings else None
+    }
+
+# --- Screen 03 & 04 & 10 & 11: Locations & Directory ---
+@app.get("/api/locations")
+def get_locations(floor_id: Optional[int] = None, db: Session = Depends(get_db)):
+    query = db.query(Location)
+    if floor_id:
+        query = query.filter(Location.floor_id == floor_id)
+    locations = query.all()
+    result = []
+    for loc in locations:
+        # Fetch adjacent locations
+        adj_records = db.query(LocationAdjacency).filter(LocationAdjacency.location_id == loc.location_id).all()
+        adj_ids = [a.adjacent_location_id for a in adj_records]
+        adj_locs = db.query(Location).filter(Location.location_id.in_(adj_ids)).all() if adj_ids else []
+
+        rooms = [al.name for al in adj_locs if al.location_type in ["LAB", "ROOM", "OFFICE"]]
+        paths = [al.name for al in adj_locs if al.location_type in ["PATH", "GATE", "STAIRS"]]
+
+        result.append({
+            "location_id": loc.location_id,
+            "floor_id": loc.floor_id,
+            "floor_name": loc.floor.name if loc.floor else "Ground Floor",
+            "name": loc.name,
+            "location_type": loc.location_type,
+            "adjacent_rooms": ", ".join(rooms) if rooms else "None",
+            "adjacent_paths": ", ".join(paths) if paths else "Main Corridor"
+        })
+    return result
+
+@app.get("/api/locations/{location_id}")
+def get_location_detail(location_id: int, db: Session = Depends(get_db)):
+    loc = db.query(Location).filter(Location.location_id == location_id).first()
+    if not loc:
+        raise HTTPException(status_code=404, detail="Location not found")
+
+    adj_records = db.query(LocationAdjacency).filter(LocationAdjacency.location_id == loc.location_id).all()
+    adj_ids = [a.adjacent_location_id for a in adj_records]
+    adj_locs = db.query(Location).filter(Location.location_id.in_(adj_ids)).all() if adj_ids else []
+
+    return {
+        "location_id": loc.location_id,
+        "name": loc.name,
+        "floor": loc.floor.name if loc.floor else "Ground Floor",
+        "type": loc.location_type,
+        "adjacent_rooms": ", ".join([a.name for a in adj_locs if a.location_type in ["LAB", "ROOM", "OFFICE"]]),
+        "adjacent_paths": ", ".join([a.name for a in adj_locs if a.location_type in ["PATH", "GATE", "STAIRS"]])
+    }
+
+# --- Screen 12: Add Location ---
+@app.post("/api/locations/add")
+def add_location(payload: LocationCreate, db: Session = Depends(get_db)):
+    new_loc = Location(
+        name=payload.name,
+        floor_id=payload.floor_id,
+        location_type=payload.location_type
+    )
+    db.add(new_loc)
+    db.commit()
+    db.refresh(new_loc)
+
+    # Link adjacent rooms
+    for adj_id in payload.adjacent_rooms:
+        if adj_id != new_loc.location_id:
+            db.add(LocationAdjacency(location_id=new_loc.location_id, adjacent_location_id=adj_id, adjacency_type="ROOM"))
+            db.add(LocationAdjacency(location_id=adj_id, adjacent_location_id=new_loc.location_id, adjacency_type="ROOM"))
+
+    # Link adjacent landmarks/paths
+    for lmk_id in payload.adjacent_landmarks:
+        if lmk_id != new_loc.location_id:
+            db.add(LocationAdjacency(location_id=new_loc.location_id, adjacent_location_id=lmk_id, adjacency_type="PATH"))
+            db.add(LocationAdjacency(location_id=lmk_id, adjacent_location_id=new_loc.location_id, adjacency_type="PATH"))
+
+    db.commit()
+    return {"status": "SUCCESS", "location_id": new_loc.location_id, "name": new_loc.name}
+
+# --- Screen 05: Manual Control & D-pad ---
+@app.post("/api/control/move")
+def control_robot_move(cmd: MoveCommand, db: Session = Depends(get_db)):
+    # Create or update control session
+    session = db.query(ControlSession).filter(
+        ControlSession.robot_id == cmd.robot_id,
+        ControlSession.ended_at.is_(None)
+    ).first()
+
+    if not session:
+        session = ControlSession(
+            robot_id=cmd.robot_id,
+            mode="MANUAL",
+            speed_mps=cmd.speed or 0.60,
+            wifi_signal_pct=92,
+            emergency_stop=False
+        )
+        db.add(session)
+    else:
+        session.speed_mps = cmd.speed or 0.60
+        session.emergency_stop = False
+    db.commit()
+
+    return {
+        "status": "COMMAND_RECEIVED",
+        "direction": cmd.direction,
+        "speed": float(session.speed_mps),
+        "robot_id": cmd.robot_id
+    }
+
+@app.post("/api/control/emergency-stop")
+def trigger_emergency_stop(req: EmergencyStopRequest, db: Session = Depends(get_db)):
+    session = db.query(ControlSession).filter(
+        ControlSession.robot_id == req.robot_id,
+        ControlSession.ended_at.is_(None)
+    ).first()
+
+    if session:
+        session.emergency_stop = True
+        session.speed_mps = 0.0
+        session.ended_at = datetime.utcnow()
+        db.commit()
+
+    return {"status": "EMERGENCY_STOP_TRIGGERED", "robot_id": req.robot_id}
+
+# --- Screen 06 & 07: Autonomous Missions ---
+@app.post("/api/missions/plan")
+def plan_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
+    nav = CampusNavigator(db)
+    route = nav.get_route_details(req.pickup_location_id, req.drop_location_id)
+    return route
+
+@app.post("/api/missions/start")
+def start_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
+    nav = CampusNavigator(db)
+    route = nav.get_route_details(req.pickup_location_id, req.drop_location_id)
+
+    # Create mission record
+    mission = Mission(
+        robot_id=req.robot_id,
+        pickup_location_id=req.pickup_location_id,
+        drop_location_id=req.drop_location_id,
+        mode="AUTO",
+        status="IN_PROGRESS",
+        distance_m=route["total_distance_m"],
+        duration_s=route["eta_seconds"],
+        started_at=datetime.utcnow()
+    )
+    db.add(mission)
+    db.commit()
+    db.refresh(mission)
+
+    # Initial track
+    track = MissionTrack(
+        mission_id=mission.mission_id,
+        location_id=req.pickup_location_id,
+        position_note=f"Departing {route['steps'][0]['name']}",
+        distance_so_far_m=0,
+        speed_mps=0.60,
+        eta_seconds=route["eta_seconds"]
+    )
+    db.add(track)
+
+    # Update robot status to BUSY
+    robot = db.query(Robot).filter(Robot.robot_id == req.robot_id).first()
+    if robot:
+        robot.status = "BUSY"
+    db.commit()
+
+    return {
+        "mission_id": mission.mission_id,
+        "status": "IN_PROGRESS",
+        "route": route
+    }
+
+@app.get("/api/missions/{mission_id}/live")
+def get_mission_live(mission_id: int, db: Session = Depends(get_db)):
+    mission = db.query(Mission).filter(Mission.mission_id == mission_id).first()
+    if not mission:
+        raise HTTPException(status_code=404, detail="Mission not found")
+
+    last_track = db.query(MissionTrack).filter(
+        MissionTrack.mission_id == mission_id
+    ).order_by(MissionTrack.recorded_at.desc()).first()
+
+    return {
+        "mission_id": mission.mission_id,
+        "robot_id": mission.robot_id,
+        "status": mission.status,
+        "pickup": mission.pickup_location.name if mission.pickup_location else "Lab 7",
+        "drop": mission.drop_location.name if mission.drop_location else "Lab 3",
+        "total_distance_m": mission.distance_m or 70,
+        "distance_so_far_m": last_track.distance_so_far_m if last_track else 35,
+        "speed_mps": float(last_track.speed_mps) if last_track else 0.60,
+        "eta_seconds": last_track.eta_seconds if last_track else 116,
+        "position_note": last_track.position_note if last_track else "Main Path · approaching Lab 3",
+        "latest_detection": latest_detection_summary
+    }
+
+# --- Screen 07: Complete or Abort Mission ---
+@app.post("/api/missions/{mission_id}/complete")
+def complete_mission(mission_id: int, req: MissionCompleteRequest = MissionCompleteRequest(), db: Session = Depends(get_db)):
+    mission = db.query(Mission).filter(Mission.mission_id == mission_id).first()
+    if not mission:
+        raise HTTPException(status_code=404, detail="Mission not found")
+
+    mission.status = req.status
+    mission.completed_at = datetime.utcnow()
+    if mission.started_at:
+        mission.duration_s = int((mission.completed_at - mission.started_at).total_seconds())
+
+    # Free robot back to AVAILABLE
+    robot = db.query(Robot).filter(Robot.robot_id == mission.robot_id).first()
+    if robot:
+        robot.status = "AVAILABLE"
+        robot.current_location_id = mission.drop_location_id
+
+    db.commit()
+    return {
+        "status": "MISSION_COMPLETED",
+        "mission_id": mission_id,
+        "final_status": mission.status,
+        "duration_s": mission.duration_s
+    }
+
+# --- Screen 08: Mission History ---
+@app.get("/api/missions/history")
+def get_mission_history(db: Session = Depends(get_db)):
+    missions = db.query(Mission).order_by(Mission.created_at.desc()).limit(30).all()
+    items = []
+    total_dist = 0
+    success_count = 0
+
+    for m in missions:
+        dist = m.distance_m or 0
+        total_dist += dist
+        if m.status == "SUCCESS":
+            success_count += 1
+
+        dur_str = f"{m.duration_s // 60}m {m.duration_s % 60}s" if m.duration_s else "0m 45s"
+        time_diff = (datetime.utcnow() - m.created_at).total_seconds()
+        if time_diff < 3600:
+            time_str = f"Just now ({int(time_diff // 60)}m ago)"
+        elif time_diff < 86400:
+            time_str = f"Today · {m.created_at.strftime('%H:%M')}"
+        else:
+            time_str = f"{m.created_at.strftime('%b %d · %H:%M')}"
+
+        items.append({
+            "mission_id": m.mission_id,
+            "pickup": m.pickup_location.name if m.pickup_location else f"Location {m.pickup_location_id}",
+            "drop": m.drop_location.name if m.drop_location else f"Location {m.drop_location_id}",
+            "status": m.status,
+            "distance_m": dist,
+            "duration": dur_str,
+            "time_ago": time_str,
+            "note": "Corridor route" if m.status == "SUCCESS" else "Stopped for obstacle"
+        })
+
+    total_m = len(missions)
+    rate = int((success_count / total_m) * 100) if total_m > 0 else 100
+
+    return {
+        "summary": {
+            "total_missions": total_m,
+            "total_distance_km": round(total_dist / 1000.0, 2),
+            "success_rate_pct": rate
+        },
+        "missions": items
+    }
+
+# --- Screen 09: Settings ---
+@app.put("/api/robots/{robot_id}/settings")
+def update_settings(robot_id: int, req: SettingsUpdateRequest, db: Session = Depends(get_db)):
+    settings = db.query(RobotSettings).filter(RobotSettings.robot_id == robot_id).first()
+    if not settings:
+        settings = RobotSettings(robot_id=robot_id)
+        db.add(settings)
+
+    if req.max_speed_mps is not None:
+        settings.max_speed_mps = req.max_speed_mps
+    if req.object_detection_enabled is not None:
+        settings.object_detection_enabled = req.object_detection_enabled
+    if req.detection_model is not None:
+        settings.detection_model = req.detection_model
+    if req.obstacle_avoidance_enabled is not None:
+        settings.obstacle_avoidance_enabled = req.obstacle_avoidance_enabled
+    if req.door_label_reading_enabled is not None:
+        settings.door_label_reading_enabled = req.door_label_reading_enabled
+
+    db.commit()
+    return {"status": "SETTINGS_UPDATED", "robot_id": robot_id}
+
+# --- Video Streaming & Mobile Camera Feed Handling ---
+@app.post("/api/video/config")
+def config_camera_source(cfg: CameraSourceConfig):
+    global camera_source, cap
+    camera_source = int(cfg.source) if cfg.source.isdigit() else cfg.source
+    if cap is not None and cap.isOpened():
+        cap.release()
+    cap = None
+    return {"status": "CAMERA_SOURCE_UPDATED", "source": str(camera_source)}
+
+@app.post("/api/video/upload-frame")
+async def upload_frame_from_phone(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    """
+    Flutter mobile app can POST raw camera frames directly to this endpoint.
+    YOLOv8 runs inference, calculates distance, logs detections to MySQL, and returns detections JSON.
+    """
+    global latest_frame, latest_detection_summary
+    contents = await file.read()
+    nparr = np.frombuffer(contents, np.uint8)
+    frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Invalid image frame")
+
+    # Fast downscale if mobile phone sends high-res picture (e.g. 12MP/48MP)
+    h, w = frame.shape[:2]
+    if max(h, w) > 640:
+        scale = 640.0 / max(h, w)
+        frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+
+    # Run detection (voice on mobile phone handles speaking)
+    annotated_frame, detections, summary = detector.process_frame(frame, source_label="PHONE CAM · HD", trigger_voice=False)
+    latest_frame = annotated_frame
+    latest_detection_summary = summary
+
+    # Log detections into MySQL `detection` table
+    try:
+        for d in detections:
+            det_record = Detection(
+                robot_id=1,
+                object_class=d["class"],
+                confidence_pct=d["confidence_pct"],
+                label_text=f"{d['distance_m']}m away ({d['zone']})",
+                detected_at=datetime.utcnow()
+            )
+            db.add(det_record)
+        db.commit()
+    except Exception as e:
+        print(f"[DB Warning] Detection logging: {e}")
+        db.rollback()
+
+    return {
+        "status": "PROCESSED",
+        "detections": detections,
+        "summary": summary
+    }
+
+def generate_video_stream():
+    global cap, latest_frame, latest_detection_summary, camera_source
+    while True:
+        annotated_frame = None
+
+        # 1. Try reading from hardware camera / IP Webcam if configured
+        if camera_source is not None:
+            if cap is None or not cap.isOpened():
+                cap = cv2.VideoCapture(camera_source)
+            if cap is not None and cap.isOpened():
+                ret, captured = cap.read()
+                if ret:
+                    annotated_frame, _, summary = detector.process_frame(captured, source_label="CAM · HD", trigger_voice=False)
+                    latest_detection_summary = summary
+
+        # 2. Fallback to latest processed frame from mobile phone
+        if annotated_frame is None:
+            if latest_frame is not None:
+                annotated_frame = latest_frame
+            else:
+                # Idle placeholder frame
+                placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
+                placeholder[:] = (30, 24, 16) # dark slate
+                cv2.putText(placeholder, "Waiting for Mobile Camera Stream...", (80, 240),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 2)
+                annotated_frame = placeholder
+
+        # Encode to JPEG
+        ret, buffer = cv2.imencode('.jpg', annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        if not ret:
+            time.sleep(0.04)
+            continue
+
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+        time.sleep(0.04) # ~25 FPS
+
+@app.get("/api/video/feed")
+def video_feed():
+    """
+    MJPEG Live Video Stream for Flutter Live View widget.
+    """
+    return StreamingResponse(
+        generate_video_stream(),
+        media_type="multipart/x-mixed-replace; boundary=frame"
+    )
+
+@app.get("/api/detections/latest")
+def get_latest_detections():
+    return latest_detection_summary
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
