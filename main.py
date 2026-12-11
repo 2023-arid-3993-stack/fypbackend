@@ -1,5 +1,7 @@
 import cv2
 import time
+import math
+import json
 import asyncio
 from datetime import datetime, timedelta
 from typing import List, Optional, Dict, Any
@@ -10,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 import numpy as np
 
-from database import engine, get_db, Base
+from database import engine, get_db, Base, SessionLocal
 from models import (
     Building, Floor, Location, LocationAdjacency,
     Robot, RobotSettings, Mission, MissionTrack,
@@ -47,11 +49,182 @@ latest_detection_summary = {
     "primary": None,
     "safety_status": "CLEAR",
     "closest_distance_m": None,
-    "recommended_action": "FORWARD",
+    "recommended_action": "MOVE FORWARD",
     "instruction": "Path is clear. Move Forward.",
-    "voice_text": "Path clear. Move forward.",
-    "arrow": "^ FORWARD ^"
+    "arrow": "^ MOVE FORWARD ^"
 }
+
+# Real-time kinematics & indoor location tracker per robot_id
+robot_live_state: Dict[int, Dict[str, Any]] = {}
+
+
+def get_or_init_robot_state(robot_id: int, db: Session) -> Dict[str, Any]:
+    if robot_id not in robot_live_state:
+        loc_id = None
+        loc_name = "Lab 7 (Docking Bay)"
+        try:
+            robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
+            if robot:
+                loc_id = robot.current_location_id
+                if robot.current_location:
+                    loc_name = robot.current_location.name
+        except Exception:
+            pass
+        robot_live_state[robot_id] = {
+            "robot_id": robot_id,
+            "x": 0.0,
+            "y": 0.0,
+            "heading_deg": 0,
+            "distance_traveled_m": 0.0,
+            "segment_distance_m": 0.0,
+            "last_action": "MOVE FORWARD",
+            "location_id": loc_id,
+            "prev_location_id": None,
+            "location_name": loc_name,
+            "position_note": f"At {loc_name} · Ready",
+            "last_db_sync": 0.0,
+            "last_det_log": 0.0,
+        }
+    return robot_live_state[robot_id]
+
+
+def update_robot_location_from_action(
+    robot_id: int,
+    action: str,
+    speed_mps: float,
+    db: Session,
+    mission_id: Optional[int] = None,
+    step_dt: float = 0.45,
+    instruction_note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Updates the robot's coordinates, heading, indoor location node, and mission telemetry
+    based on either a manual D-pad command or an autonomous obstacle-avoidance decision.
+    """
+    state = get_or_init_robot_state(robot_id, db)
+    act = (action or "MOVE FORWARD").upper().strip()
+    state["last_action"] = act
+
+    # Normalize direction
+    step_m = 0.0
+    if "LEFT" in act:
+        state["heading_deg"] = (state["heading_deg"] - 15) % 360
+        step_m = max(0.15, speed_mps * step_dt * 0.7)
+    elif "RIGHT" in act:
+        state["heading_deg"] = (state["heading_deg"] + 15) % 360
+        step_m = max(0.15, speed_mps * step_dt * 0.7)
+    elif "BACKWARD" in act:
+        step_m = -max(0.15, speed_mps * step_dt * 0.6)
+    elif "FORWARD" in act:
+        step_m = max(0.20, speed_mps * step_dt)
+    elif "STOP" in act:
+        step_m = 0.0
+
+    rad = math.radians(state["heading_deg"])
+    state["x"] = round(state["x"] + step_m * math.sin(rad), 2)
+    state["y"] = round(state["y"] + step_m * math.cos(rad), 2)
+    abs_step = abs(step_m)
+    state["distance_traveled_m"] = round(state["distance_traveled_m"] + abs_step, 1)
+    state["segment_distance_m"] += abs_step
+
+    now = time.time()
+    mission_progress = None
+
+    try:
+        # 1. Active Mission Progress & Location Transition
+        if mission_id is not None:
+            mission = db.query(Mission).filter(
+                Mission.mission_id == mission_id,
+                Mission.status == "IN_PROGRESS",
+            ).first()
+            if mission:
+                nav = CampusNavigator(db)
+                route = nav.get_route_details(mission.pickup_location_id, mission.drop_location_id)
+                steps = route.get("steps", [])
+                total_m = max(1, mission.distance_m or route.get("total_distance_m", 50))
+
+                last_track = db.query(MissionTrack).filter(
+                    MissionTrack.mission_id == mission_id
+                ).order_by(MissionTrack.recorded_at.desc()).first()
+
+                prev_dist = float(last_track.distance_so_far_m) if last_track else 0.0
+                new_dist = min(float(total_m), prev_dist + max(0.0, step_m))
+                ratio = new_dist / total_m
+
+                if steps:
+                    step_idx = min(len(steps) - 1, int(ratio * len(steps)))
+                    cur_step = steps[step_idx]
+                    state["location_id"] = cur_step["location_id"]
+                    state["location_name"] = cur_step["name"]
+
+                remaining_m = max(0.0, total_m - new_dist)
+                eta_s = int(remaining_m / max(0.3, speed_mps))
+                note = f"{act}: {state['location_name']} ({int(new_dist)}/{total_m}m)"
+                state["position_note"] = note
+
+                if now - state["last_db_sync"] >= 2.0:
+                    state["last_db_sync"] = now
+                    db.add(MissionTrack(
+                        mission_id=mission_id,
+                        location_id=state["location_id"],
+                        position_note=note[:200],
+                        distance_so_far_m=int(round(new_dist)),
+                        speed_mps=round(speed_mps, 2),
+                        eta_seconds=eta_s,
+                    ))
+                    robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
+                    if robot and state["location_id"]:
+                        robot.current_location_id = state["location_id"]
+                        robot.last_seen_at = datetime.utcnow()
+                    db.commit()
+
+                mission_progress = {
+                    "mission_id": mission_id,
+                    "distance_so_far_m": int(round(new_dist)),
+                    "total_distance_m": int(total_m),
+                    "eta_seconds": eta_s,
+                    "speed_mps": round(speed_mps, 2),
+                }
+        else:
+            # 2. Free-roam / Live Test Mode: advance along adjacent graph locations every 4.0m
+            if state["segment_distance_m"] >= 4.0 and state["location_id"] is not None:
+                state["segment_distance_m"] = 0.0
+                adj_rows = db.query(LocationAdjacency).filter(
+                    LocationAdjacency.location_id == state["location_id"]
+                ).all()
+                if adj_rows:
+                    candidates = [a.adjacent_location_id for a in adj_rows]
+                    non_back = [c for c in candidates if c != state["prev_location_id"]]
+                    chosen_id = non_back[0] if non_back else candidates[0]
+                    next_loc = db.query(Location).filter(Location.location_id == chosen_id).first()
+                    if next_loc:
+                        state["prev_location_id"] = state["location_id"]
+                        state["location_id"] = next_loc.location_id
+                        state["location_name"] = next_loc.name
+                        robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
+                        if robot:
+                            robot.current_location_id = next_loc.location_id
+                            robot.last_seen_at = datetime.utcnow()
+                        db.commit()
+
+            summary_note = instruction_note or act.title()
+            state["position_note"] = f"{summary_note} · {state['location_name']}"
+    except Exception as e:
+        print(f"[LocationTracker Warning] {e}")
+        db.rollback()
+
+    return {
+        "robot_id": robot_id,
+        "location_id": state["location_id"],
+        "location_name": state["location_name"],
+        "x": state["x"],
+        "y": state["y"],
+        "heading_deg": state["heading_deg"],
+        "distance_traveled_m": state["distance_traveled_m"],
+        "last_action": state["last_action"],
+        "position_note": state["position_note"],
+        "mission_progress": mission_progress,
+    }
 
 # --- Pydantic Request/Response Schemas ---
 class LocationCreate(BaseModel):
@@ -345,11 +518,21 @@ def control_robot_move(cmd: MoveCommand, db: Session = Depends(get_db)):
         session.emergency_stop = False
     db.commit()
 
+    loc_update = update_robot_location_from_action(
+        robot_id=cmd.robot_id,
+        action=cmd.direction,
+        speed_mps=float(session.speed_mps),
+        db=db,
+        step_dt=1.0,
+        instruction_note=f"Manual: {cmd.direction}",
+    )
+
     return {
         "status": "COMMAND_RECEIVED",
         "direction": cmd.direction,
         "speed": float(session.speed_mps),
-        "robot_id": cmd.robot_id
+        "robot_id": cmd.robot_id,
+        "location_update": loc_update,
     }
 
 @app.post("/api/control/emergency-stop")
@@ -365,7 +548,34 @@ def trigger_emergency_stop(req: EmergencyStopRequest, db: Session = Depends(get_
         session.ended_at = datetime.utcnow()
         db.commit()
 
-    return {"status": "EMERGENCY_STOP_TRIGGERED", "robot_id": req.robot_id}
+    loc_update = update_robot_location_from_action(
+        robot_id=req.robot_id,
+        action="STOP",
+        speed_mps=0.0,
+        db=db,
+        instruction_note="Emergency Stop Triggered",
+    )
+
+    return {
+        "status": "EMERGENCY_STOP_TRIGGERED",
+        "robot_id": req.robot_id,
+        "location_update": loc_update,
+    }
+
+@app.get("/api/robots/{robot_id}/location")
+def get_robot_location(robot_id: int, db: Session = Depends(get_db)):
+    state = get_or_init_robot_state(robot_id, db)
+    return {
+        "robot_id": robot_id,
+        "location_id": state["location_id"],
+        "location_name": state["location_name"],
+        "x": state["x"],
+        "y": state["y"],
+        "heading_deg": state["heading_deg"],
+        "distance_traveled_m": state["distance_traveled_m"],
+        "last_action": state["last_action"],
+        "position_note": state["position_note"],
+    }
 
 # --- Screen 06 & 07: Autonomous Missions ---
 @app.post("/api/missions/plan")
@@ -548,8 +758,8 @@ def config_camera_source(cfg: CameraSourceConfig):
 @app.post("/api/video/upload-frame")
 async def upload_frame_from_phone(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """
-    Flutter mobile app can POST raw camera frames directly to this endpoint.
-    YOLOv8 runs inference, calculates distance, logs detections to MySQL, and returns detections JSON.
+    Legacy HTTP fallback endpoint for uploading single camera frames.
+    Prefer WebSocket `/ws/vision` for continuous real-time streaming.
     """
     global latest_frame, latest_detection_summary
     contents = await file.read()
@@ -559,18 +769,24 @@ async def upload_frame_from_phone(file: UploadFile = File(...), db: Session = De
     if frame is None:
         raise HTTPException(status_code=400, detail="Invalid image frame")
 
-    # Fast downscale if mobile phone sends high-res picture (e.g. 12MP/48MP)
     h, w = frame.shape[:2]
     if max(h, w) > 640:
         scale = 640.0 / max(h, w)
         frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+        h, w = frame.shape[:2]
 
-    # Run detection (voice on mobile phone handles speaking)
-    annotated_frame, detections, summary = detector.process_frame(frame, source_label="PHONE CAM · HD", trigger_voice=False)
+    annotated_frame, detections, summary = detector.process_frame(frame, source_label="PHONE CAM · HD")
     latest_frame = annotated_frame
     latest_detection_summary = summary
 
-    # Log detections into MySQL `detection` table
+    loc_update = update_robot_location_from_action(
+        robot_id=1,
+        action=summary["recommended_action"],
+        speed_mps=0.60,
+        db=db,
+        instruction_note=summary["instruction"],
+    )
+
     try:
         for d in detections:
             det_record = Detection(
@@ -588,9 +804,134 @@ async def upload_frame_from_phone(file: UploadFile = File(...), db: Session = De
 
     return {
         "status": "PROCESSED",
+        "frame_width": w,
+        "frame_height": h,
         "detections": detections,
-        "summary": summary
+        "summary": summary,
+        "location_update": loc_update,
     }
+
+
+@app.websocket("/ws/vision")
+async def websocket_vision_stream(
+    websocket: WebSocket,
+    robot_id: int = Query(1),
+    mission_id: Optional[int] = Query(None),
+):
+    """
+    Continuous bidirectional WebSocket channel for live mobile camera streaming.
+    - Client sends binary JPEG camera frames (or JSON control/move messages).
+    - Server runs YOLOv8n obstacle detection, decides MOVE LEFT / MOVE RIGHT / MOVE FORWARD / MOVE BACKWARD,
+      updates robot location/coordinates based on movement decisions, and replies immediately in real time.
+    """
+    global latest_frame, latest_detection_summary
+    await websocket.accept()
+    db = SessionLocal()
+    frame_counter = 0
+    print(f"[WebSocket /ws/vision] Connected: robot_id={robot_id}, mission_id={mission_id}")
+
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+
+            # 1. Binary JPEG Frame from Mobile Camera
+            frame_bytes = message.get("bytes")
+            if frame_bytes:
+                nparr = np.frombuffer(frame_bytes, np.uint8)
+                frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                if frame is None:
+                    await websocket.send_json({"type": "error", "detail": "Invalid frame bytes"})
+                    continue
+
+                h, w = frame.shape[:2]
+                if max(h, w) > 640:
+                    scale = 640.0 / max(h, w)
+                    frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+                    h, w = frame.shape[:2]
+
+                annotated_frame, detections, summary = await asyncio.to_thread(
+                    detector.process_frame, frame, "WS LIVE · HD"
+                )
+                latest_frame = annotated_frame
+                latest_detection_summary = summary
+                frame_counter += 1
+
+                # Update robot location based on obstacle-avoidance decision
+                loc_update = update_robot_location_from_action(
+                    robot_id=robot_id,
+                    action=summary["recommended_action"],
+                    speed_mps=0.60,
+                    db=db,
+                    mission_id=mission_id,
+                    step_dt=0.35,
+                    instruction_note=summary["instruction"],
+                )
+
+                # Throttle MySQL detection row inserts (~1s) for smooth streaming speed
+                state = get_or_init_robot_state(robot_id, db)
+                now = time.time()
+                if detections and (now - state.get("last_det_log", 0.0) >= 1.0):
+                    state["last_det_log"] = now
+                    try:
+                        for d in detections[:5]:
+                            db.add(Detection(
+                                robot_id=robot_id,
+                                mission_id=mission_id,
+                                object_class=d["class"],
+                                confidence_pct=d["confidence_pct"],
+                                label_text=f"{d['distance_m']}m ({d['zone']}) -> {summary['recommended_action']}",
+                                detected_at=datetime.utcnow(),
+                            ))
+                        db.commit()
+                    except Exception as e:
+                        print(f"[DB Warning] WS Detection logging: {e}")
+                        db.rollback()
+
+                await websocket.send_json({
+                    "type": "vision_result",
+                    "frame_id": frame_counter,
+                    "frame_width": w,
+                    "frame_height": h,
+                    "detections": detections,
+                    "summary": summary,
+                    "location_update": loc_update,
+                })
+
+            # 2. Optional JSON Control / Ping Message over same WebSocket
+            elif message.get("text"):
+                try:
+                    payload = json.loads(message["text"])
+                except Exception:
+                    continue
+
+                msg_type = payload.get("type")
+                if msg_type == "ping":
+                    await websocket.send_json({"type": "pong", "ts": time.time()})
+                elif msg_type == "move":
+                    direction = payload.get("direction", "STOP")
+                    speed = float(payload.get("speed", 0.6))
+                    loc_update = update_robot_location_from_action(
+                        robot_id=robot_id,
+                        action=direction,
+                        speed_mps=speed,
+                        db=db,
+                        mission_id=mission_id,
+                        step_dt=1.0,
+                        instruction_note=f"Manual: {direction}",
+                    )
+                    await websocket.send_json({
+                        "type": "location_update",
+                        "location_update": loc_update,
+                    })
+    except WebSocketDisconnect:
+        print(f"[WebSocket /ws/vision] Disconnected: robot_id={robot_id}")
+    except Exception as e:
+        print(f"[WebSocket /ws/vision] Error: {e}")
+    finally:
+        db.close()
+
 
 def generate_video_stream():
     global cap, latest_frame, latest_detection_summary, camera_source
@@ -604,7 +945,7 @@ def generate_video_stream():
             if cap is not None and cap.isOpened():
                 ret, captured = cap.read()
                 if ret:
-                    annotated_frame, _, summary = detector.process_frame(captured, source_label="CAM · HD", trigger_voice=False)
+                    annotated_frame, _, summary = detector.process_frame(captured, source_label="CAM · HD")
                     latest_detection_summary = summary
 
         # 2. Fallback to latest processed frame from mobile phone
@@ -615,8 +956,8 @@ def generate_video_stream():
                 # Idle placeholder frame
                 placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
                 placeholder[:] = (30, 24, 16) # dark slate
-                cv2.putText(placeholder, "Waiting for Mobile Camera Stream...", (80, 240),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 200, 200), 2)
+                cv2.putText(placeholder, "Waiting for WebSocket Camera Stream...", (65, 240),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.68, (200, 200, 200), 2)
                 annotated_frame = placeholder
 
         # Encode to JPEG
