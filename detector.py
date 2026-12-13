@@ -93,113 +93,190 @@ class VisionDetector:
         else:
             return "CENTER"
 
+    def get_safe_area_rect(self, frame_width: int, frame_height: int) -> Tuple[int, int, int, int]:
+        """Returns [x1, y1, x2, y2] for the central driving Safe Area Bounding Box."""
+        sx1 = int(frame_width * 0.25)
+        sy1 = int(frame_height * 0.22)
+        sx2 = int(frame_width * 0.75)
+        sy2 = int(frame_height * 0.90)
+        return sx1, sy1, sx2, sy2
+
+    def check_in_safe_area(
+        self, bbox: List[int], safe_rect: Tuple[int, int, int, int]
+    ) -> bool:
+        """True if an obstacle bounding box intrudes into the Safe Area Bounding Box."""
+        x1, y1, x2, y2 = bbox
+        sx1, sy1, sx2, sy2 = safe_rect
+        ix1 = max(x1, sx1)
+        iy1 = max(y1, sy1)
+        ix2 = min(x2, sx2)
+        iy2 = min(y2, sy2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return False
+
+        inter_area = (ix2 - ix1) * (iy2 - iy1)
+        obj_area = max(1, (x2 - x1) * (y2 - y1))
+        safe_area = max(1, (sx2 - sx1) * (sy2 - sy1))
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
+        center_inside = (sx1 <= cx <= sx2) and (sy1 <= cy <= sy2)
+        return center_inside or (inter_area / obj_area) >= 0.12 or (inter_area / safe_area) >= 0.03
+
+    def _lane_overlap_ratio(
+        self, bbox: List[int], lane_x1: float, lane_x2: float, safe_y1: int, safe_y2: int
+    ) -> float:
+        """Fraction of a horizontal escape lane blocked by bbox within the Safe Area vertical band."""
+        x1, y1, x2, y2 = bbox
+        if y2 < safe_y1 or y1 > safe_y2:
+            return 0.0
+        ox1 = max(float(x1), lane_x1)
+        ox2 = min(float(x2), lane_x2)
+        if ox2 <= ox1:
+            return 0.0
+        lane_w = max(1.0, lane_x2 - lane_x1)
+        return (ox2 - ox1) / lane_w
+
     def analyze_navigation(
-        self, detections: List[Dict[str, Any]], primary: Dict[str, Any] | None
+        self,
+        detections: List[Dict[str, Any]],
+        primary: Dict[str, Any] | None,
+        frame_width: int = 640,
+        frame_height: int = 480,
     ) -> Dict[str, Any]:
         """
-        Evaluates Left, Center, and Right zones and decides best navigation action:
-        - MOVE FORWARD: Path is clear.
-        - MOVE RIGHT: Obstacle on Left or Center, right side has more clearance.
-        - MOVE LEFT: Obstacle on Right or Center, left side has more clearance.
-        - MOVE BACKWARD: Obstacle dangerously close (<0.9m) or all directions blocked.
+        Evaluates objects inside the visible Safe Area Bounding Box [25%-75% W, 22%-90% H]
+        plus left/center/right corridor clearance and suggests:
+        - MOVE FORWARD: Safe Area Bounding Box is clear.
+        - MOVE RIGHT: Object inside Safe Area blocks center/left; right side is open.
+        - MOVE LEFT: Object inside Safe Area blocks center/right; left side is open.
+        - STOP: Path is completely blocked (left, center & right blocked or imminent collision).
         """
-        if not detections or primary is None:
+        sx1, sy1, sx2, sy2 = self.get_safe_area_rect(frame_width, frame_height)
+        safe_objs = [d for d in detections if d.get("in_safe_area")]
+
+        if not detections or primary is None or not safe_objs:
+            note = "Safe area clear. Move Forward."
+            if primary is not None and primary["distance_m"] < 3.5:
+                note = f"Safe area clear ({primary['class'].capitalize()} outside at {primary['distance_m']}m). Move Forward."
             return {
                 "action": "MOVE FORWARD",
-                "instruction": "Path is clear. Move Forward.",
+                "instruction": note,
                 "arrow": "^ MOVE FORWARD ^",
                 "color": (34, 197, 94),  # Green
+                "safe_violated": False,
+                "left_blocked": False,
+                "center_blocked": False,
+                "right_blocked": False,
             }
 
-        left_clearance = min(
-            [d["distance_m"] for d in detections if d["zone"] == "LEFT"], default=99.0
-        )
-        center_clearance = min(
-            [d["distance_m"] for d in detections if d["zone"] == "CENTER"], default=99.0
-        )
-        right_clearance = min(
-            [d["distance_m"] for d in detections if d["zone"] == "RIGHT"], default=99.0
-        )
-        min_distance = min(left_clearance, center_clearance, right_clearance)
+        # Analyze blockage across Left, Center, Right escape lanes
+        left_lane = (0.05 * frame_width, 0.36 * frame_width)
+        center_lane = (0.34 * frame_width, 0.66 * frame_width)
+        right_lane = (0.64 * frame_width, 0.95 * frame_width)
 
-        obj_name = primary["class"].capitalize()
-        dist = primary["distance_m"]
+        left_blocked = False
+        center_blocked = False
+        right_blocked = False
 
-        # 1. CRITICAL CLOSE-RANGE OBSTACLE OR ALL PATHS BLOCKED -> MOVE BACKWARD
-        if center_clearance < 0.9 or (
-            center_clearance < 1.6 and left_clearance < 1.6 and right_clearance < 1.6
+        for d in detections:
+            is_blocking_candidate = d.get("in_safe_area") or d["distance_m"] < 2.4
+            if not is_blocking_candidate:
+                continue
+            bbox = d["bbox"]
+            if self._lane_overlap_ratio(bbox, left_lane[0], left_lane[1], sy1, sy2) >= 0.35 or (
+                d["zone"] == "LEFT" and d["distance_m"] < 2.2
+            ):
+                left_blocked = True
+            if self._lane_overlap_ratio(bbox, center_lane[0], center_lane[1], sy1, sy2) >= 0.25 or (
+                d["zone"] == "CENTER" and d.get("in_safe_area")
+            ):
+                center_blocked = True
+            if self._lane_overlap_ratio(bbox, right_lane[0], right_lane[1], sy1, sy2) >= 0.35 or (
+                d["zone"] == "RIGHT" and d["distance_m"] < 2.2
+            ):
+                right_blocked = True
+
+        safe_primary = min(safe_objs, key=lambda d: d["distance_m"])
+        obj_name = safe_primary["class"].capitalize()
+        dist = safe_primary["distance_m"]
+        cx_primary = safe_primary["center"][0]
+
+        # 1. PATH COMPLETELY BLOCKED -> STOP
+        if (left_blocked and center_blocked and right_blocked) or (
+            dist < 0.75 and (sx2 - sx1) > 0 and (safe_primary["bbox"][2] - safe_primary["bbox"][0]) >= 0.65 * (sx2 - sx1)
         ):
             return {
-                "action": "MOVE BACKWARD",
-                "instruction": f"Stop & Move Backward — {obj_name} too close ({dist}m)!",
-                "arrow": "v MOVE BACKWARD v",
+                "action": "STOP",
+                "instruction": f"STOP — Path completely blocked by {obj_name} ({dist}m)!",
+                "arrow": "[STOP] PATH BLOCKED",
                 "color": (0, 0, 239),  # Red
+                "safe_violated": True,
+                "left_blocked": left_blocked,
+                "center_blocked": center_blocked,
+                "right_blocked": right_blocked,
             }
 
-        # 2. CENTER OBSTACLE AVOIDANCE -> DECIDE MOVE LEFT OR MOVE RIGHT
-        if center_clearance < 2.6:
-            if right_clearance >= 1.5 and right_clearance >= left_clearance:
+        # 2. OBJECT IN SAFE AREA -> STEER TOWARD CLEAR PATH (LEFT OR RIGHT)
+        if not right_blocked and left_blocked:
+            return {
+                "action": "MOVE RIGHT",
+                "instruction": f"Move Right — {obj_name} in safe area ({dist}m)",
+                "arrow": ">>> MOVE RIGHT >>>",
+                "color": (0, 165, 255),  # Orange
+                "safe_violated": True,
+                "left_blocked": left_blocked,
+                "center_blocked": center_blocked,
+                "right_blocked": right_blocked,
+            }
+
+        if not left_blocked and right_blocked:
+            return {
+                "action": "MOVE LEFT",
+                "instruction": f"Move Left — {obj_name} in safe area ({dist}m)",
+                "arrow": "<<< MOVE LEFT <<<",
+                "color": (0, 165, 255),  # Orange
+                "safe_violated": True,
+                "left_blocked": left_blocked,
+                "center_blocked": center_blocked,
+                "right_blocked": right_blocked,
+            }
+
+        # Both sides appear free (obstacle mainly in center) or edge-only intrusion:
+        # choose side with greater clearance relative to frame center
+        if not right_blocked and not left_blocked:
+            if cx_primary <= frame_width * 0.50:
                 return {
                     "action": "MOVE RIGHT",
-                    "instruction": f"Move Right — {obj_name} ahead ({dist}m)",
+                    "instruction": f"Move Right — {obj_name} in safe area ({dist}m)",
                     "arrow": ">>> MOVE RIGHT >>>",
-                    "color": (0, 165, 255),  # Orange
-                }
-            elif left_clearance >= 1.5:
-                return {
-                    "action": "MOVE LEFT",
-                    "instruction": f"Move Left — {obj_name} ahead ({dist}m)",
-                    "arrow": "<<< MOVE LEFT <<<",
-                    "color": (0, 165, 255),  # Orange
+                    "color": (0, 165, 255),
+                    "safe_violated": True,
+                    "left_blocked": left_blocked,
+                    "center_blocked": center_blocked,
+                    "right_blocked": right_blocked,
                 }
             else:
                 return {
-                    "action": "MOVE BACKWARD",
-                    "instruction": f"Move Backward — Path blocked by {obj_name} ({dist}m)",
-                    "arrow": "v MOVE BACKWARD v",
-                    "color": (0, 0, 239),  # Red
+                    "action": "MOVE LEFT",
+                    "instruction": f"Move Left — {obj_name} in safe area ({dist}m)",
+                    "arrow": "<<< MOVE LEFT <<<",
+                    "color": (0, 165, 255),
+                    "safe_violated": True,
+                    "left_blocked": left_blocked,
+                    "center_blocked": center_blocked,
+                    "right_blocked": right_blocked,
                 }
 
-        # 3. SIDE OBSTACLE AVOIDANCE -> STEER TO CLEAR SIDE
-        if left_clearance < 1.8 and right_clearance >= left_clearance:
-            left_obj = next(
-                (d["class"].capitalize() for d in detections if d["zone"] == "LEFT"),
-                "Obstacle",
-            )
-            return {
-                "action": "MOVE RIGHT",
-                "instruction": f"Move Right — {left_obj} on Left ({left_clearance}m)",
-                "arrow": ">>> MOVE RIGHT >>>",
-                "color": (0, 165, 255),  # Orange
-            }
-
-        if right_clearance < 1.8:
-            right_obj = next(
-                (d["class"].capitalize() for d in detections if d["zone"] == "RIGHT"),
-                "Obstacle",
-            )
-            return {
-                "action": "MOVE LEFT",
-                "instruction": f"Move Left — {right_obj} on Right ({right_clearance}m)",
-                "arrow": "<<< MOVE LEFT <<<",
-                "color": (0, 165, 255),  # Orange
-            }
-
-        # 4. DISTANT OBSTACLE DETECTED -> MOVE FORWARD WITH CAUTION
-        if min_distance < 3.5:
-            return {
-                "action": "MOVE FORWARD",
-                "instruction": f"Move Forward — {obj_name} at {dist}m",
-                "arrow": "^ MOVE FORWARD ^",
-                "color": (0, 165, 255),  # Orange
-            }
-
-        # 5. COMPLETELY CLEAR
+        # Fallback if both sides are blocked while object is inside safe area -> STOP
         return {
-            "action": "MOVE FORWARD",
-            "instruction": "Path is clear. Move Forward.",
-            "arrow": "^ MOVE FORWARD ^",
-            "color": (34, 197, 94),  # Green
+            "action": "STOP",
+            "instruction": f"STOP — Safe area & side lanes blocked by {obj_name} ({dist}m)!",
+            "arrow": "[STOP] PATH BLOCKED",
+            "color": (0, 0, 239),
+            "safe_violated": True,
+            "left_blocked": left_blocked,
+            "center_blocked": center_blocked,
+            "right_blocked": right_blocked,
         }
 
     def process_frame(
@@ -212,6 +289,8 @@ class VisionDetector:
         Returns: (annotated_frame, detections_list, summary_status)
         """
         h, w = frame.shape[:2]
+        safe_rect = self.get_safe_area_rect(w, h)
+        sx1, sy1, sx2, sy2 = safe_rect
         detections = []
         closest_distance = 999.0
         primary_obstacle = None
@@ -235,12 +314,14 @@ class VisionDetector:
                     dist = self.estimate_distance(cls_name, box_h)
                     cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
                     zone = self.determine_zone(cx, w)
+                    in_safe = self.check_in_safe_area([x1, y1, x2, y2], safe_rect)
 
                     det_info = {
                         "class": cls_name,
                         "confidence_pct": conf_pct,
                         "distance_m": dist,
                         "zone": zone,
+                        "in_safe_area": in_safe,
                         "bbox": [x1, y1, x2, y2],
                         "center": [cx, cy],
                     }
@@ -251,8 +332,8 @@ class VisionDetector:
                         primary_obstacle = det_info
 
                     color = (34, 197, 94)  # Green
-                    if dist < 1.8:
-                        color = (0, 0, 239)  # Red for danger
+                    if in_safe or dist < 1.8:
+                        color = (0, 0, 239) if dist < 1.8 else (0, 165, 255)
                     elif dist < 3.0:
                         color = (0, 165, 255)  # Orange for caution
 
@@ -261,7 +342,8 @@ class VisionDetector:
                     cv2.line(frame, (cx - cross_size, cy), (cx + cross_size, cy), color, 2)
                     cv2.line(frame, (cx, cy - cross_size), (cx, cy + cross_size), color, 2)
 
-                    label = f"{cls_name.capitalize()} {conf_pct}% | {dist}m [{zone}]"
+                    safe_tag = " [SAFE BOX]" if in_safe else ""
+                    label = f"{cls_name.capitalize()} {conf_pct}% | {dist}m [{zone}]{safe_tag}"
                     (tw, th), _ = cv2.getTextSize(
                         label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 2
                     )
@@ -296,7 +378,31 @@ class VisionDetector:
             cv2.line(frame, (l_x, y_dash), (l_x, y_dash + 10), (100, 116, 139), 1)
             cv2.line(frame, (r_x, y_dash), (r_x, y_dash + 10), (100, 116, 139), 1)
 
-        nav_decision = self.analyze_navigation(detections, primary_obstacle)
+        nav_decision = self.analyze_navigation(detections, primary_obstacle, frame_width=w, frame_height=h)
+
+        # Visible Safe Area Bounding Box (Green when clear, Orange when object intrudes, Red when blocked/STOP)
+        safe_violated = bool(nav_decision.get("safe_violated", False))
+        if nav_decision["action"] == "STOP":
+            safe_color = (0, 0, 239)
+            safe_label = "SAFE AREA · BLOCKED"
+        elif safe_violated:
+            safe_color = (0, 165, 255)
+            safe_label = "SAFE AREA · OBSTACLE"
+        else:
+            safe_color = (34, 197, 94)
+            safe_label = "SAFE AREA · CLEAR"
+
+        cv2.rectangle(frame, (sx1, sy1), (sx2, sy2), safe_color, 2)
+        cv2.putText(
+            frame,
+            safe_label,
+            (sx1 + 8, max(20, sy1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            safe_color,
+            2,
+            cv2.LINE_AA,
+        )
 
         # HUD Overlay 1: Top Left - LIVE FEED
         cv2.rectangle(frame, (10, 10), (120, 36), (15, 23, 42), -1)
@@ -342,7 +448,11 @@ class VisionDetector:
         )
 
         safety_status = "CLEAR"
-        if primary_obstacle:
+        if nav_decision["action"] == "STOP":
+            safety_status = "BLOCKED"
+        elif safe_violated and primary_obstacle:
+            safety_status = "DANGER" if primary_obstacle["distance_m"] < 1.8 else f"CAUTION ({primary_obstacle['distance_m']} m)"
+        elif primary_obstacle:
             if primary_obstacle["distance_m"] < 1.8:
                 safety_status = "DANGER"
             elif primary_obstacle["distance_m"] < 3.0:
@@ -356,6 +466,14 @@ class VisionDetector:
             "recommended_action": nav_decision["action"],
             "instruction": nav_decision["instruction"],
             "arrow": nav_decision["arrow"],
+            "safe_area": {
+                "bbox": [sx1, sy1, sx2, sy2],
+                "norm_bbox": [0.25, 0.22, 0.75, 0.90],
+                "violated": safe_violated,
+                "left_blocked": bool(nav_decision.get("left_blocked", False)),
+                "center_blocked": bool(nav_decision.get("center_blocked", False)),
+                "right_blocked": bool(nav_decision.get("right_blocked", False)),
+            },
         }
 
         return frame, detections, summary
