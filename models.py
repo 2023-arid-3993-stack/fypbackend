@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTime, ForeignKey, Boolean, Numeric, UniqueConstraint
+from sqlalchemy import Column, Integer, BigInteger, SmallInteger, String, DateTime, ForeignKey, Boolean, Numeric, UniqueConstraint, CheckConstraint
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -39,8 +39,15 @@ class Location(Base):
 class LocationAdjacency(Base):
     __tablename__ = "location_adjacency"
     location_id = Column(Integer, ForeignKey("location.location_id", ondelete="CASCADE"), primary_key=True)
-    adjacent_location_id = Column(Integer, ForeignKey("location.location_id", ondelete="CASCADE"), primary_key=True)
-    adjacency_type = Column(String(10), primary_key=True)  # ROOM, PATH, DOOR
+    adjacent_location_id = Column(Integer, ForeignKey("location.location_id"), primary_key=True)
+    adjacency_type = Column(String(10), primary_key=True)  # LT, ROOM
+    side = Column(String(10), nullable=False)  # LEFT, RIGHT
+
+    __table_args__ = (
+        CheckConstraint("adjacency_type IN ('LT', 'ROOM')", name="chk_adjacency_type"),
+        CheckConstraint("side IN ('LEFT', 'RIGHT')", name="chk_adjacency_side"),
+        CheckConstraint("location_id <> adjacent_location_id", name="chk_not_self"),
+    )
 
 class Robot(Base):
     __tablename__ = "robot"
@@ -93,7 +100,6 @@ class Mission(Base):
     drop_location = relationship("Location", foreign_keys=[drop_location_id])
     abort_location = relationship("Location", foreign_keys=[abort_location_id])
     tracks = relationship("MissionTrack", back_populates="mission", cascade="all, delete-orphan")
-    detections = relationship("Detection", back_populates="mission")
 
 class MissionTrack(Base):
     __tablename__ = "mission_track"
@@ -108,19 +114,26 @@ class MissionTrack(Base):
 
     mission = relationship("Mission", back_populates="tracks")
     location = relationship("Location")
+    detections = relationship("Detection", back_populates="mission_track")
 
 class Detection(Base):
     __tablename__ = "detection"
     detection_id = Column(BigInteger, primary_key=True, autoincrement=True)
     robot_id = Column(Integer, ForeignKey("robot.robot_id"), nullable=False)
-    mission_id = Column(Integer, ForeignKey("mission.mission_id"), nullable=True)
     object_class = Column(String(50), nullable=False)  # person, chair, backpack, etc.
     label_text = Column(String(100), nullable=True)
     confidence_pct = Column(SmallInteger, nullable=True)
+    distance_m = Column(Numeric(4, 2), nullable=True)
+    guidance_cmd = Column(String(100), nullable=True)
     detected_at = Column(DateTime, default=datetime.utcnow)
+    track_id = Column(BigInteger, ForeignKey("mission_track.track_id"), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("confidence_pct >= 0 AND confidence_pct <= 100", name="chk_detection_confidence"),
+    )
 
     robot = relationship("Robot", back_populates="detections")
-    mission = relationship("Mission", back_populates="detections")
+    mission_track = relationship("MissionTrack", back_populates="detections")
 
 class ControlSession(Base):
     __tablename__ = "control_session"

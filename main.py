@@ -133,6 +133,15 @@ def get_or_init_robot_state(robot_id: int, db: Session) -> Dict[str, Any]:
     return robot_live_state[robot_id]
 
 
+def _latest_mission_track_id(mission_id: Optional[int], db: Session) -> Optional[int]:
+    if mission_id is None:
+        return None
+    row = db.query(MissionTrack.track_id).filter(
+        MissionTrack.mission_id == mission_id
+    ).order_by(MissionTrack.track_id.desc()).first()
+    return row[0] if row else None
+
+
 def apply_ocr_location_update(
     robot_id: int,
     ocr_match: Dict[str, Any],
@@ -209,21 +218,25 @@ def apply_ocr_location_update(
                         state["last_action"] = "STOP"
                         state["position_note"] = note
 
-                        db.add(Detection(
-                            robot_id=robot_id,
-                            mission_id=mission_id,
-                            object_class="ocr_location",
-                            confidence_pct=conf_pct,
-                            label_text=f"OCR DROP '{raw_text}' -> {matched_name}",
-                            detected_at=datetime.utcnow(),
-                        ))
-                        db.add(MissionTrack(
+                        drop_track = MissionTrack(
                             mission_id=mission_id,
                             location_id=matched_id,
                             position_note=note[:200],
                             distance_so_far_m=int(total_m),
                             speed_mps=0.0,
                             eta_seconds=0,
+                        )
+                        db.add(drop_track)
+                        db.flush()
+                        db.add(Detection(
+                            robot_id=robot_id,
+                            track_id=drop_track.track_id,
+                            object_class="ocr_location",
+                            label_text=f"OCR DROP '{raw_text}' -> {matched_name}"[:100],
+                            confidence_pct=max(0, min(100, int(conf_pct))),
+                            distance_m=None,
+                            guidance_cmd="STOP",
+                            detected_at=datetime.utcnow(),
                         ))
                         db.commit()
                         return {
@@ -261,21 +274,25 @@ def apply_ocr_location_update(
                         note = f"Start verified: {matched_name} · En route to {drop_name}"
                         state["position_note"] = note
                         state["last_ocr_log"] = now
-                        db.add(Detection(
-                            robot_id=robot_id,
-                            mission_id=mission_id,
-                            object_class="ocr_location",
-                            confidence_pct=conf_pct,
-                            label_text=f"OCR START '{raw_text}' -> {matched_name}",
-                            detected_at=datetime.utcnow(),
-                        ))
-                        db.add(MissionTrack(
+                        start_track = MissionTrack(
                             mission_id=mission_id,
                             location_id=matched_id,
                             position_note=note[:200],
                             distance_so_far_m=0,
                             speed_mps=0.60,
                             eta_seconds=mission.duration_s or 60,
+                        )
+                        db.add(start_track)
+                        db.flush()
+                        db.add(Detection(
+                            robot_id=robot_id,
+                            track_id=start_track.track_id,
+                            object_class="ocr_location",
+                            label_text=f"OCR START '{raw_text}' -> {matched_name}"[:100],
+                            confidence_pct=max(0, min(100, int(conf_pct))),
+                            distance_m=None,
+                            guidance_cmd="MOVE FORWARD",
+                            detected_at=datetime.utcnow(),
                         ))
                         db.commit()
                         return {
@@ -299,14 +316,7 @@ def apply_ocr_location_update(
         # Log general / waypoint OCR detection & MissionTrack throttled (~1.5s) or immediately on location change
         if location_changed or (now - state.get("last_ocr_log", 0.0) >= 1.5):
             state["last_ocr_log"] = now
-            db.add(Detection(
-                robot_id=robot_id,
-                mission_id=mission_id,
-                object_class="ocr_location",
-                confidence_pct=conf_pct,
-                label_text=f"OCR '{raw_text}' -> {matched_name}",
-                detected_at=datetime.utcnow(),
-            ))
+            track_id_for_det = _latest_mission_track_id(mission_id, db)
 
             if mission_id is not None:
                 mission = db.query(Mission).filter(
@@ -337,14 +347,28 @@ def apply_ocr_location_update(
                         note = f"Location: {matched_name}"
                         speed_log = 0.60
                     state["position_note"] = note
-                    db.add(MissionTrack(
+                    wp_track = MissionTrack(
                         mission_id=mission_id,
                         location_id=matched_id,
                         position_note=note[:200],
                         distance_so_far_m=new_dist,
                         speed_mps=speed_log,
                         eta_seconds=eta_s,
-                    ))
+                    )
+                    db.add(wp_track)
+                    db.flush()
+                    track_id_for_det = wp_track.track_id
+
+            db.add(Detection(
+                robot_id=robot_id,
+                track_id=track_id_for_det,
+                object_class="ocr_location",
+                label_text=f"OCR '{raw_text}' -> {matched_name}"[:100],
+                confidence_pct=max(0, min(100, int(conf_pct))),
+                distance_m=None,
+                guidance_cmd=str(state.get("last_action", "MOVE FORWARD"))[:100],
+                detected_at=datetime.utcnow(),
+            ))
 
         db.commit()
     except Exception as e:
@@ -593,10 +617,16 @@ def update_robot_location_from_action(
     }
 
 # --- Pydantic Request/Response Schemas ---
+class AdjacencyItemInput(BaseModel):
+    adjacent_location_id: int
+    adjacency_type: str = "ROOM"  # 'LT' or 'ROOM'
+    side: str = "RIGHT"           # 'LEFT' or 'RIGHT'
+
 class LocationCreate(BaseModel):
     name: str
     floor_id: int
     location_type: str  # LAB, OFFICE, ROOM, STAIRS, GATE
+    adjacencies: List[AdjacencyItemInput] = []
     adjacent_rooms: List[int] = []
     adjacent_landmarks: List[int] = []
 
@@ -667,21 +697,22 @@ def startup_db_check():
 
             # Adjacencies (Corridor Graph)
             adjacencies = [
-                (loc_map["Lab 7 (Docking Bay)"], loc_map["Lab 6"], "ROOM"),
-                (loc_map["Lab 6"], loc_map["Lab 5"], "ROOM"),
-                (loc_map["Lab 5"], loc_map["Lab 4"], "ROOM"),
-                (loc_map["Lab 4"], loc_map["Lab 3"], "ROOM"),
-                (loc_map["Lab 3"], loc_map["Admin"], "ROOM"),
-                (loc_map["Admin"], loc_map["Reception"], "ROOM"),
-                (loc_map["Lab 1"], loc_map["Lab 2"], "ROOM"),
-                (loc_map["Lab 1"], loc_map["Server's Office"], "ROOM"),
-                (loc_map["Lab 6"], loc_map["Main Corridor"], "PATH"),
-                (loc_map["Lab 5"], loc_map["Main Corridor"], "PATH"),
-                (loc_map["Lab 3"], loc_map["Main Corridor"], "PATH"),
+                (loc_map["Lab 7 (Docking Bay)"], loc_map["Lab 6"], "ROOM", "RIGHT"),
+                (loc_map["Lab 6"], loc_map["Lab 5"], "ROOM", "RIGHT"),
+                (loc_map["Lab 5"], loc_map["Lab 4"], "ROOM", "RIGHT"),
+                (loc_map["Lab 4"], loc_map["Lab 3"], "ROOM", "RIGHT"),
+                (loc_map["Lab 3"], loc_map["Admin"], "ROOM", "RIGHT"),
+                (loc_map["Admin"], loc_map["Reception"], "ROOM", "RIGHT"),
+                (loc_map["Lab 1"], loc_map["Lab 2"], "ROOM", "RIGHT"),
+                (loc_map["Lab 1"], loc_map["Server's Office"], "ROOM", "RIGHT"),
+                (loc_map["Lab 6"], loc_map["Main Corridor"], "LT", "RIGHT"),
+                (loc_map["Lab 5"], loc_map["Main Corridor"], "LT", "RIGHT"),
+                (loc_map["Lab 3"], loc_map["Main Corridor"], "LT", "RIGHT"),
             ]
-            for a, b, atype in adjacencies:
-                db.add(LocationAdjacency(location_id=a, adjacent_location_id=b, adjacency_type=atype))
-                db.add(LocationAdjacency(location_id=b, adjacent_location_id=a, adjacency_type=atype))
+            for a, b, atype, side in adjacencies:
+                opp_side = "LEFT" if side == "RIGHT" else "RIGHT"
+                db.add(LocationAdjacency(location_id=a, adjacent_location_id=b, adjacency_type=atype, side=side))
+                db.add(LocationAdjacency(location_id=b, adjacent_location_id=a, adjacency_type=atype, side=opp_side))
             db.commit()
 
             # Robots
@@ -806,6 +837,39 @@ def get_robot_details(robot_id: int, db: Session = Depends(get_db)):
     }
 
 # --- Screen 03 & 04 & 10 & 11: Locations & Directory ---
+def _serialize_location_adjacencies(loc_id: int, db: Session) -> Dict[str, Any]:
+    adj_records = db.query(LocationAdjacency).filter(LocationAdjacency.location_id == loc_id).all()
+    adj_ids = [a.adjacent_location_id for a in adj_records]
+    adj_map = {
+        al.location_id: al
+        for al in (db.query(Location).filter(Location.location_id.in_(adj_ids)).all() if adj_ids else [])
+    }
+    rooms = []
+    lts = []
+    items = []
+    for rec in adj_records:
+        al = adj_map.get(rec.adjacent_location_id)
+        if not al:
+            continue
+        label = f"{al.name} ({rec.side})"
+        if rec.adjacency_type == "LT":
+            lts.append(label)
+        else:
+            rooms.append(label)
+        items.append({
+            "adjacent_location_id": rec.adjacent_location_id,
+            "name": al.name,
+            "location_type": al.location_type,
+            "adjacency_type": rec.adjacency_type,
+            "side": rec.side,
+        })
+    return {
+        "rooms_text": ", ".join(rooms) if rooms else "None",
+        "lt_text": ", ".join(lts) if lts else "None",
+        "adjacencies": items,
+    }
+
+
 @app.get("/api/locations")
 def get_locations(floor_id: Optional[int] = None, db: Session = Depends(get_db)):
     query = db.query(Location)
@@ -814,22 +878,16 @@ def get_locations(floor_id: Optional[int] = None, db: Session = Depends(get_db))
     locations = query.all()
     result = []
     for loc in locations:
-        # Fetch adjacent locations
-        adj_records = db.query(LocationAdjacency).filter(LocationAdjacency.location_id == loc.location_id).all()
-        adj_ids = [a.adjacent_location_id for a in adj_records]
-        adj_locs = db.query(Location).filter(Location.location_id.in_(adj_ids)).all() if adj_ids else []
-
-        rooms = [al.name for al in adj_locs if al.location_type in ["LAB", "ROOM", "OFFICE"]]
-        paths = [al.name for al in adj_locs if al.location_type in ["PATH", "GATE", "STAIRS"]]
-
+        adj_info = _serialize_location_adjacencies(loc.location_id, db)
         result.append({
             "location_id": loc.location_id,
             "floor_id": loc.floor_id,
             "floor_name": loc.floor.name if loc.floor else "Ground Floor",
             "name": loc.name,
             "location_type": loc.location_type,
-            "adjacent_rooms": ", ".join(rooms) if rooms else "None",
-            "adjacent_paths": ", ".join(paths) if paths else "Main Corridor"
+            "adjacent_rooms": adj_info["rooms_text"],
+            "adjacent_paths": adj_info["lt_text"],
+            "adjacencies": adj_info["adjacencies"],
         })
     return result
 
@@ -839,42 +897,71 @@ def get_location_detail(location_id: int, db: Session = Depends(get_db)):
     if not loc:
         raise HTTPException(status_code=404, detail="Location not found")
 
-    adj_records = db.query(LocationAdjacency).filter(LocationAdjacency.location_id == loc.location_id).all()
-    adj_ids = [a.adjacent_location_id for a in adj_records]
-    adj_locs = db.query(Location).filter(Location.location_id.in_(adj_ids)).all() if adj_ids else []
-
+    adj_info = _serialize_location_adjacencies(loc.location_id, db)
     return {
         "location_id": loc.location_id,
         "name": loc.name,
         "floor": loc.floor.name if loc.floor else "Ground Floor",
         "type": loc.location_type,
-        "adjacent_rooms": ", ".join([a.name for a in adj_locs if a.location_type in ["LAB", "ROOM", "OFFICE"]]),
-        "adjacent_paths": ", ".join([a.name for a in adj_locs if a.location_type in ["PATH", "GATE", "STAIRS"]])
+        "adjacent_rooms": adj_info["rooms_text"],
+        "adjacent_paths": adj_info["lt_text"],
+        "adjacencies": adj_info["adjacencies"],
     }
 
 # --- Screen 12: Add Location ---
 @app.post("/api/locations/add")
 def add_location(payload: LocationCreate, db: Session = Depends(get_db)):
     new_loc = Location(
-        name=payload.name,
+        name=payload.name.strip(),
         floor_id=payload.floor_id,
-        location_type=payload.location_type
+        location_type=payload.location_type.strip().upper(),
     )
     db.add(new_loc)
     db.commit()
     db.refresh(new_loc)
 
-    # Link adjacent rooms
-    for adj_id in payload.adjacent_rooms:
-        if adj_id != new_loc.location_id:
-            db.add(LocationAdjacency(location_id=new_loc.location_id, adjacent_location_id=adj_id, adjacency_type="ROOM"))
-            db.add(LocationAdjacency(location_id=adj_id, adjacent_location_id=new_loc.location_id, adjacency_type="ROOM"))
+    normalized_adj: Dict[tuple, str] = {}
+    for item in payload.adjacencies:
+        if item.adjacent_location_id == new_loc.location_id:
+            continue
+        atype = item.adjacency_type.strip().upper()
+        if atype == "PATH":
+            atype = "LT"
+        if atype not in ("LT", "ROOM"):
+            raise HTTPException(status_code=400, detail=f"Invalid adjacency_type: {item.adjacency_type}")
+        side = item.side.strip().upper()
+        if side not in ("LEFT", "RIGHT"):
+            raise HTTPException(status_code=400, detail=f"Invalid side: {item.side}")
+        normalized_adj[(item.adjacent_location_id, atype)] = side
 
-    # Link adjacent landmarks/paths
+    for adj_id in payload.adjacent_rooms:
+        if adj_id != new_loc.location_id and (adj_id, "ROOM") not in normalized_adj:
+            normalized_adj[(adj_id, "ROOM")] = "RIGHT"
+
     for lmk_id in payload.adjacent_landmarks:
-        if lmk_id != new_loc.location_id:
-            db.add(LocationAdjacency(location_id=new_loc.location_id, adjacent_location_id=lmk_id, adjacency_type="PATH"))
-            db.add(LocationAdjacency(location_id=lmk_id, adjacent_location_id=new_loc.location_id, adjacency_type="PATH"))
+        if lmk_id != new_loc.location_id and (lmk_id, "LT") not in normalized_adj:
+            normalized_adj[(lmk_id, "LT")] = "RIGHT"
+
+    for (adj_id, atype), side in normalized_adj.items():
+        opp_side = "LEFT" if side == "RIGHT" else "RIGHT"
+        db.add(LocationAdjacency(
+            location_id=new_loc.location_id,
+            adjacent_location_id=adj_id,
+            adjacency_type=atype,
+            side=side,
+        ))
+        existing_rev = db.query(LocationAdjacency).filter(
+            LocationAdjacency.location_id == adj_id,
+            LocationAdjacency.adjacent_location_id == new_loc.location_id,
+            LocationAdjacency.adjacency_type == atype,
+        ).first()
+        if not existing_rev:
+            db.add(LocationAdjacency(
+                location_id=adj_id,
+                adjacent_location_id=new_loc.location_id,
+                adjacency_type=atype,
+                side=opp_side,
+            ))
 
     db.commit()
     get_cached_db_locations(db, force_refresh=True)
@@ -1156,10 +1243,13 @@ async def upload_frame_from_phone(file: UploadFile = File(...), db: Session = De
         for d in detections:
             det_record = Detection(
                 robot_id=1,
+                track_id=None,
                 object_class=d["class"],
-                confidence_pct=d["confidence_pct"],
-                label_text=f"{d['distance_m']}m away ({d['zone']})",
-                detected_at=datetime.utcnow()
+                label_text=f"{d['distance_m']}m ({d['zone']})"[:100],
+                confidence_pct=max(0, min(100, int(d["confidence_pct"]))),
+                distance_m=round(float(d["distance_m"]), 2),
+                guidance_cmd=summary["recommended_action"][:100],
+                detected_at=datetime.utcnow(),
             )
             db.add(det_record)
         db.commit()
@@ -1267,14 +1357,17 @@ async def websocket_vision_stream(
                 now = time.time()
                 if detections and (now - state.get("last_det_log", 0.0) >= 1.0):
                     state["last_det_log"] = now
+                    active_track_id = _latest_mission_track_id(mission_id, db)
                     try:
                         for d in detections[:5]:
                             db.add(Detection(
                                 robot_id=robot_id,
-                                mission_id=mission_id,
+                                track_id=active_track_id,
                                 object_class=d["class"],
-                                confidence_pct=d["confidence_pct"],
-                                label_text=f"{d['distance_m']}m ({d['zone']}) -> {summary['recommended_action']}",
+                                label_text=f"{d['distance_m']}m ({d['zone']})"[:100],
+                                confidence_pct=max(0, min(100, int(d["confidence_pct"]))),
+                                distance_m=round(float(d["distance_m"]), 2),
+                                guidance_cmd=summary["recommended_action"][:100],
                                 detected_at=datetime.utcnow(),
                             ))
                         db.commit()
