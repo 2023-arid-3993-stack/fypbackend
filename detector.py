@@ -41,6 +41,8 @@ KNOWN_HEIGHTS = {
 
 # Empirical camera focal length factor (pixel height at 1 meter distance for 480p/720p frame)
 FOCAL_LENGTH_PIXELS = 650.0
+# Active obstacle detection & avoidance range in meters
+MAX_DETECTION_DISTANCE_M = 2.0
 
 
 class VisionDetector:
@@ -152,12 +154,15 @@ class VisionDetector:
         - STOP: Path is completely blocked (left, center & right blocked or imminent collision).
         """
         sx1, sy1, sx2, sy2 = self.get_safe_area_rect(frame_width, frame_height)
-        safe_objs = [d for d in detections if d.get("in_safe_area")]
+        safe_objs = [
+            d for d in detections
+            if d.get("in_safe_area") and d["distance_m"] <= MAX_DETECTION_DISTANCE_M
+        ]
 
         if not detections or primary is None or not safe_objs:
-            note = "Safe area clear. Move Forward."
-            if primary is not None and primary["distance_m"] < 3.5:
-                note = f"Safe area clear ({primary['class'].capitalize()} outside at {primary['distance_m']}m). Move Forward."
+            note = "Path clear. Move forward."
+            if primary is not None and primary["distance_m"] <= MAX_DETECTION_DISTANCE_M:
+                note = f"Safe zone clear ({primary['class'].capitalize()} at {primary['distance_m']}m). Move forward."
             return {
                 "action": "MOVE FORWARD",
                 "instruction": note,
@@ -169,7 +174,7 @@ class VisionDetector:
                 "right_blocked": False,
             }
 
-        # Analyze blockage across Left, Center, Right escape lanes
+        # Analyze blockage across Left, Center, Right escape lanes (within 2.0m detection range)
         left_lane = (0.05 * frame_width, 0.36 * frame_width)
         center_lane = (0.34 * frame_width, 0.66 * frame_width)
         right_lane = (0.64 * frame_width, 0.95 * frame_width)
@@ -179,12 +184,11 @@ class VisionDetector:
         right_blocked = False
 
         for d in detections:
-            is_blocking_candidate = d.get("in_safe_area") or d["distance_m"] < 2.4
-            if not is_blocking_candidate:
+            if d["distance_m"] > MAX_DETECTION_DISTANCE_M:
                 continue
             bbox = d["bbox"]
             if self._lane_overlap_ratio(bbox, left_lane[0], left_lane[1], sy1, sy2) >= 0.35 or (
-                d["zone"] == "LEFT" and d["distance_m"] < 2.2
+                d["zone"] == "LEFT" and d["distance_m"] <= MAX_DETECTION_DISTANCE_M
             ):
                 left_blocked = True
             if self._lane_overlap_ratio(bbox, center_lane[0], center_lane[1], sy1, sy2) >= 0.25 or (
@@ -192,7 +196,7 @@ class VisionDetector:
             ):
                 center_blocked = True
             if self._lane_overlap_ratio(bbox, right_lane[0], right_lane[1], sy1, sy2) >= 0.35 or (
-                d["zone"] == "RIGHT" and d["distance_m"] < 2.2
+                d["zone"] == "RIGHT" and d["distance_m"] <= MAX_DETECTION_DISTANCE_M
             ):
                 right_blocked = True
 
@@ -207,7 +211,7 @@ class VisionDetector:
         ):
             return {
                 "action": "STOP",
-                "instruction": f"STOP — Path completely blocked by {obj_name} ({dist}m)!",
+                "instruction": f"Path blocked ({obj_name}, {dist}m). Stop.",
                 "arrow": "[STOP] PATH BLOCKED",
                 "color": (0, 0, 239),  # Red
                 "safe_violated": True,
@@ -220,7 +224,7 @@ class VisionDetector:
         if not right_blocked and left_blocked:
             return {
                 "action": "MOVE RIGHT",
-                "instruction": f"Move Right — {obj_name} in safe area ({dist}m)",
+                "instruction": f"{obj_name} in safe zone ({dist}m). Move right.",
                 "arrow": ">>> MOVE RIGHT >>>",
                 "color": (0, 165, 255),  # Orange
                 "safe_violated": True,
@@ -232,7 +236,7 @@ class VisionDetector:
         if not left_blocked and right_blocked:
             return {
                 "action": "MOVE LEFT",
-                "instruction": f"Move Left — {obj_name} in safe area ({dist}m)",
+                "instruction": f"{obj_name} in safe zone ({dist}m). Move left.",
                 "arrow": "<<< MOVE LEFT <<<",
                 "color": (0, 165, 255),  # Orange
                 "safe_violated": True,
@@ -247,7 +251,7 @@ class VisionDetector:
             if cx_primary <= frame_width * 0.50:
                 return {
                     "action": "MOVE RIGHT",
-                    "instruction": f"Move Right — {obj_name} in safe area ({dist}m)",
+                    "instruction": f"{obj_name} in safe zone ({dist}m). Move right.",
                     "arrow": ">>> MOVE RIGHT >>>",
                     "color": (0, 165, 255),
                     "safe_violated": True,
@@ -258,7 +262,7 @@ class VisionDetector:
             else:
                 return {
                     "action": "MOVE LEFT",
-                    "instruction": f"Move Left — {obj_name} in safe area ({dist}m)",
+                    "instruction": f"{obj_name} in safe zone ({dist}m). Move left.",
                     "arrow": "<<< MOVE LEFT <<<",
                     "color": (0, 165, 255),
                     "safe_violated": True,
@@ -270,7 +274,7 @@ class VisionDetector:
         # Fallback if both sides are blocked while object is inside safe area -> STOP
         return {
             "action": "STOP",
-            "instruction": f"STOP — Safe area & side lanes blocked by {obj_name} ({dist}m)!",
+            "instruction": f"Path blocked ({obj_name}, {dist}m). Stop.",
             "arrow": "[STOP] PATH BLOCKED",
             "color": (0, 0, 239),
             "safe_violated": True,
@@ -312,6 +316,10 @@ class VisionDetector:
                     box_h = y2 - y1
 
                     dist = self.estimate_distance(cls_name, box_h)
+                    # Only detect obstacles within 2.0 meters
+                    if dist > MAX_DETECTION_DISTANCE_M:
+                        continue
+
                     cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
                     zone = self.determine_zone(cx, w)
                     in_safe = self.check_in_safe_area([x1, y1, x2, y2], safe_rect)
@@ -332,10 +340,10 @@ class VisionDetector:
                         primary_obstacle = det_info
 
                     color = (34, 197, 94)  # Green
-                    if in_safe or dist < 1.8:
-                        color = (0, 0, 239) if dist < 1.8 else (0, 165, 255)
-                    elif dist < 3.0:
-                        color = (0, 165, 255)  # Orange for caution
+                    if dist <= 1.2:
+                        color = (0, 0, 239)  # Red for close danger
+                    elif in_safe or dist <= MAX_DETECTION_DISTANCE_M:
+                        color = (0, 165, 255)  # Orange within 2m safe/range
 
                     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
                     cross_size = 10
@@ -451,11 +459,11 @@ class VisionDetector:
         if nav_decision["action"] == "STOP":
             safety_status = "BLOCKED"
         elif safe_violated and primary_obstacle:
-            safety_status = "DANGER" if primary_obstacle["distance_m"] < 1.8 else f"CAUTION ({primary_obstacle['distance_m']} m)"
+            safety_status = "DANGER" if primary_obstacle["distance_m"] <= 1.2 else f"CAUTION ({primary_obstacle['distance_m']} m)"
         elif primary_obstacle:
-            if primary_obstacle["distance_m"] < 1.8:
+            if primary_obstacle["distance_m"] <= 1.2:
                 safety_status = "DANGER"
-            elif primary_obstacle["distance_m"] < 3.0:
+            elif primary_obstacle["distance_m"] <= MAX_DETECTION_DISTANCE_M:
                 safety_status = f"CAUTION ({primary_obstacle['distance_m']} m)"
 
         summary = {

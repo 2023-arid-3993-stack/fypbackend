@@ -16,7 +16,7 @@ from database import engine, get_db, Base, SessionLocal
 from models import (
     Building, Floor, Location, LocationAdjacency,
     Robot, RobotSettings, Mission, MissionTrack,
-    Detection, ControlSession
+    Detection
 )
 from detector import VisionDetector
 from ocr_engine import LocationOCREngine
@@ -161,7 +161,7 @@ def apply_ocr_location_update(
     state["ocr_matched"] = True
     state["ocr_detected_text"] = raw_text
     state["last_ocr_match_ts"] = now
-    state["position_note"] = f"OCR Verified: {matched_name} ({conf_pct}%)"
+    state["position_note"] = f"OCR verified: {matched_name}"
 
     try:
         robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
@@ -184,10 +184,15 @@ def apply_ocr_location_update(
                     state["position_note"] = f"Mission Completed! Stopped at {matched_name}"
                 elif mission.status == "IN_PROGRESS":
                     same_start_drop = (mission.pickup_location_id == mission.drop_location_id)
-                    # 1. Check Drop Location Match -> STOP & COMPLETE MISSION
-                    if matched_id == mission.drop_location_id and (
-                        not same_start_drop or state.get("mission_pickup_started")
-                    ):
+                    pickup_verified = bool(state.get("mission_pickup_started"))
+                    can_complete_drop = (
+                        matched_id == mission.drop_location_id
+                        and pickup_verified
+                        and (not same_start_drop or (now - state.get("pickup_started_ts", 0.0)) >= 2.0)
+                    )
+
+                    # 1. Drop OCR ONLY completes mission AFTER Pickup OCR has matched
+                    if can_complete_drop:
                         mission.status = "SUCCESS"
                         mission.completed_at = datetime.utcnow()
                         if mission.started_at:
@@ -197,7 +202,7 @@ def apply_ocr_location_update(
                             robot.current_location_id = matched_id
 
                         total_m = max(1, mission.distance_m or 50)
-                        note = f"Drop OCR Verified: {matched_name} · Mission Completed"
+                        note = f"Arrived at {matched_name} · Mission completed"
                         state["mission_completed"] = True
                         state["mission_status"] = "SUCCESS"
                         state["ocr_mission_event"] = "COMPLETED"
@@ -234,58 +239,62 @@ def apply_ocr_location_update(
                             "ocr_matched": True,
                             "ocr_detected_text": raw_text,
                             "mission_status": "SUCCESS",
-                            "mission_pickup_started": state.get("mission_pickup_started", False),
+                            "mission_pickup_started": True,
                             "mission_completed": True,
                             "ocr_mission_event": "COMPLETED",
                         }
 
-                    # 2. Check Start (Pickup) Location Match -> START LOCATION / NAVIGATION
-                    elif matched_id == mission.pickup_location_id:
-                        first_start = not state.get("mission_pickup_started")
+                    # 2. Check Start (Pickup) Location Match -> UPDATE LOCATION & START MISSION
+                    elif matched_id == mission.pickup_location_id and not pickup_verified:
+                        if robot:
+                            robot.current_location_id = matched_id
+                            robot.last_seen_at = datetime.utcnow()
+                        state["location_id"] = matched_id
+                        state["location_name"] = matched_name
                         state["mission_pickup_started"] = True
+                        state["pickup_started_ts"] = now
                         state["mission_completed"] = False
                         state["mission_status"] = "IN_PROGRESS"
                         state["ocr_mission_event"] = "STARTED"
                         state["last_action"] = "MOVE FORWARD"
                         drop_name = mission.drop_location.name if mission.drop_location else f"Location {mission.drop_location_id}"
-                        note = f"Start OCR Verified: {matched_name} · Moving to {drop_name}"
+                        note = f"Start verified: {matched_name} · En route to {drop_name}"
                         state["position_note"] = note
-                        if first_start:
-                            state["last_ocr_log"] = now
-                            db.add(Detection(
-                                robot_id=robot_id,
-                                mission_id=mission_id,
-                                object_class="ocr_location",
-                                confidence_pct=conf_pct,
-                                label_text=f"OCR START '{raw_text}' -> {matched_name}",
-                                detected_at=datetime.utcnow(),
-                            ))
-                            db.add(MissionTrack(
-                                mission_id=mission_id,
-                                location_id=matched_id,
-                                position_note=note[:200],
-                                distance_so_far_m=0,
-                                speed_mps=0.60,
-                                eta_seconds=mission.duration_s or 60,
-                            ))
-                            db.commit()
-                            return {
-                                "robot_id": robot_id,
-                                "location_id": state["location_id"],
-                                "location_name": state["location_name"],
-                                "x": state["x"],
-                                "y": state["y"],
-                                "heading_deg": state["heading_deg"],
-                                "distance_traveled_m": state["distance_traveled_m"],
-                                "last_action": state["last_action"],
-                                "position_note": state["position_note"],
-                                "ocr_matched": True,
-                                "ocr_detected_text": raw_text,
-                                "mission_status": "IN_PROGRESS",
-                                "mission_pickup_started": True,
-                                "mission_completed": False,
-                                "ocr_mission_event": "STARTED",
-                            }
+                        state["last_ocr_log"] = now
+                        db.add(Detection(
+                            robot_id=robot_id,
+                            mission_id=mission_id,
+                            object_class="ocr_location",
+                            confidence_pct=conf_pct,
+                            label_text=f"OCR START '{raw_text}' -> {matched_name}",
+                            detected_at=datetime.utcnow(),
+                        ))
+                        db.add(MissionTrack(
+                            mission_id=mission_id,
+                            location_id=matched_id,
+                            position_note=note[:200],
+                            distance_so_far_m=0,
+                            speed_mps=0.60,
+                            eta_seconds=mission.duration_s or 60,
+                        ))
+                        db.commit()
+                        return {
+                            "robot_id": robot_id,
+                            "location_id": state["location_id"],
+                            "location_name": state["location_name"],
+                            "x": state["x"],
+                            "y": state["y"],
+                            "heading_deg": state["heading_deg"],
+                            "distance_traveled_m": state["distance_traveled_m"],
+                            "last_action": state["last_action"],
+                            "position_note": state["position_note"],
+                            "ocr_matched": True,
+                            "ocr_detected_text": raw_text,
+                            "mission_status": "IN_PROGRESS",
+                            "mission_pickup_started": True,
+                            "mission_completed": False,
+                            "ocr_mission_event": "STARTED",
+                        }
 
         # Log general / waypoint OCR detection & MissionTrack throttled (~1.5s) or immediately on location change
         if location_changed or (now - state.get("last_ocr_log", 0.0) >= 1.5):
@@ -309,23 +318,31 @@ def apply_ocr_location_update(
                     route = nav.get_route_details(mission.pickup_location_id, mission.drop_location_id)
                     path_ids = route.get("path_ids", [])
                     total_m = max(1, mission.distance_m or route.get("total_distance_m", 50))
-                    if matched_id in path_ids and len(path_ids) > 1:
-                        idx = path_ids.index(matched_id)
-                        new_dist = int(round((idx / (len(path_ids) - 1)) * total_m))
+                    if not state.get("mission_pickup_started"):
+                        pickup_name = mission.pickup_location.name if mission.pickup_location else f"Location {mission.pickup_location_id}"
+                        new_dist = 0
+                        eta_s = int(total_m / 0.6)
+                        note = f"At {matched_name} · Awaiting start ({pickup_name})"
+                        speed_log = 0.0
                     else:
-                        last_track = db.query(MissionTrack).filter(
-                            MissionTrack.mission_id == mission_id
-                        ).order_by(MissionTrack.recorded_at.desc()).first()
-                        new_dist = last_track.distance_so_far_m if last_track else 0
-                    eta_s = int(max(0, total_m - new_dist) / 0.6)
-                    note = f"OCR Sign: {matched_name}"
+                        if matched_id in path_ids and len(path_ids) > 1:
+                            idx = path_ids.index(matched_id)
+                            new_dist = int(round((idx / (len(path_ids) - 1)) * total_m))
+                        else:
+                            last_track = db.query(MissionTrack).filter(
+                                MissionTrack.mission_id == mission_id
+                            ).order_by(MissionTrack.recorded_at.desc()).first()
+                            new_dist = last_track.distance_so_far_m if last_track else 0
+                        eta_s = int(max(0, total_m - new_dist) / 0.6)
+                        note = f"Location: {matched_name}"
+                        speed_log = 0.60
                     state["position_note"] = note
                     db.add(MissionTrack(
                         mission_id=mission_id,
                         location_id=matched_id,
                         position_note=note[:200],
                         distance_so_far_m=new_dist,
-                        speed_mps=0.60,
+                        speed_mps=speed_log,
                         eta_seconds=eta_s,
                     ))
 
@@ -470,9 +487,7 @@ def update_robot_location_from_action(
                 pickup_name = mission.pickup_location.name if mission.pickup_location else f"Location {mission.pickup_location_id}"
                 if not ocr_recently_locked:
                     state["ocr_matched"] = False
-                    state["location_id"] = mission.pickup_location_id
-                    state["location_name"] = pickup_name
-                    state["position_note"] = f"Scan Start OCR ({pickup_name}) to Begin"
+                    state["position_note"] = f"At {state['location_name']} · Scan Start OCR ({pickup_name})"
                 mission_progress = {
                     "mission_id": mission_id,
                     "distance_so_far_m": 0,
@@ -584,16 +599,6 @@ class LocationCreate(BaseModel):
     location_type: str  # LAB, OFFICE, ROOM, STAIRS, GATE
     adjacent_rooms: List[int] = []
     adjacent_landmarks: List[int] = []
-
-class MoveCommand(BaseModel):
-    robot_id: int
-    direction: str  # FORWARD, BACKWARD, LEFT, RIGHT, STOP
-    speed: Optional[float] = 0.60
-
-class EmergencyStopRequest(BaseModel):
-    robot_id: int
-    session_id: Optional[int] = None
-    reason: Optional[str] = "Manual Trigger"
 
 class MissionStartRequest(BaseModel):
     robot_id: int
@@ -735,6 +740,34 @@ def get_robots(db: Session = Depends(get_db)):
         })
     return result
 
+@app.post("/api/robots/{robot_id}/connect")
+def connect_robot(robot_id: int, db: Session = Depends(get_db)):
+    robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
+    if not robot:
+        raise HTTPException(status_code=404, detail="Robot not found")
+    if robot.status != "AVAILABLE":
+        raise HTTPException(status_code=409, detail=f"Robot {robot.name} is currently {robot.status}")
+
+    robot.last_seen_at = datetime.utcnow()
+    db.commit()
+    get_or_init_robot_state(robot_id, db)
+
+    loc_name = robot.current_location.name if robot.current_location else "In Transit"
+    return {
+        "status": "CONNECTED",
+        "robot": {
+            "robot_id": robot.robot_id,
+            "name": robot.name,
+            "device_address": robot.device_address,
+            "hardware": robot.hardware,
+            "firmware_version": robot.firmware_version,
+            "status": robot.status,
+            "battery_pct": robot.battery_pct,
+            "current_location_id": robot.current_location_id,
+            "current_location_name": loc_name,
+        },
+    }
+
 @app.post("/api/robots/{robot_id}/release")
 def release_robot(robot_id: int, db: Session = Depends(get_db)):
     robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
@@ -847,73 +880,6 @@ def add_location(payload: LocationCreate, db: Session = Depends(get_db)):
     get_cached_db_locations(db, force_refresh=True)
     return {"status": "SUCCESS", "location_id": new_loc.location_id, "name": new_loc.name}
 
-# --- Screen 05: Manual Control & D-pad ---
-@app.post("/api/control/move")
-def control_robot_move(cmd: MoveCommand, db: Session = Depends(get_db)):
-    # Create or update control session
-    session = db.query(ControlSession).filter(
-        ControlSession.robot_id == cmd.robot_id,
-        ControlSession.ended_at.is_(None)
-    ).first()
-
-    if not session:
-        session = ControlSession(
-            robot_id=cmd.robot_id,
-            mode="MANUAL",
-            speed_mps=cmd.speed or 0.60,
-            wifi_signal_pct=92,
-            emergency_stop=False
-        )
-        db.add(session)
-    else:
-        session.speed_mps = cmd.speed or 0.60
-        session.emergency_stop = False
-    db.commit()
-
-    loc_update = update_robot_location_from_action(
-        robot_id=cmd.robot_id,
-        action=cmd.direction,
-        speed_mps=float(session.speed_mps),
-        db=db,
-        step_dt=1.0,
-        instruction_note=f"Manual: {cmd.direction}",
-    )
-
-    return {
-        "status": "COMMAND_RECEIVED",
-        "direction": cmd.direction,
-        "speed": float(session.speed_mps),
-        "robot_id": cmd.robot_id,
-        "location_update": loc_update,
-    }
-
-@app.post("/api/control/emergency-stop")
-def trigger_emergency_stop(req: EmergencyStopRequest, db: Session = Depends(get_db)):
-    session = db.query(ControlSession).filter(
-        ControlSession.robot_id == req.robot_id,
-        ControlSession.ended_at.is_(None)
-    ).first()
-
-    if session:
-        session.emergency_stop = True
-        session.speed_mps = 0.0
-        session.ended_at = datetime.utcnow()
-        db.commit()
-
-    loc_update = update_robot_location_from_action(
-        robot_id=req.robot_id,
-        action="STOP",
-        speed_mps=0.0,
-        db=db,
-        instruction_note="Emergency Stop Triggered",
-    )
-
-    return {
-        "status": "EMERGENCY_STOP_TRIGGERED",
-        "robot_id": req.robot_id,
-        "location_update": loc_update,
-    }
-
 @app.get("/api/robots/{robot_id}/location")
 def get_robot_location(robot_id: int, db: Session = Depends(get_db)):
     state = get_or_init_robot_state(robot_id, db)
@@ -986,6 +952,7 @@ def start_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
     state["mission_pickup_id"] = req.pickup_location_id
     state["mission_drop_id"] = req.drop_location_id
     state["mission_pickup_started"] = False
+    state["pickup_started_ts"] = 0.0
     state["mission_completed"] = False
     state["mission_status"] = "IN_PROGRESS"
     state["ocr_mission_event"] = None
@@ -1289,7 +1256,7 @@ async def websocket_vision_stream(
                 # If Drop OCR completed the mission, enforce STOP command in summary & live HUD
                 if loc_update.get("mission_completed"):
                     summary["recommended_action"] = "STOP"
-                    summary["instruction"] = f"STOP — Arrived at {loc_update['location_name']}. Mission Completed!"
+                    summary["instruction"] = f"Arrived at {loc_update['location_name']}. Mission completed."
                     summary["safety_status"] = "ARRIVED"
                     summary["arrow"] = "[STOP] MISSION COMPLETE"
 
@@ -1326,32 +1293,15 @@ async def websocket_vision_stream(
                     "location_update": loc_update,
                 })
 
-            # 2. Optional JSON Control / Ping Message over same WebSocket
+            # 2. Optional JSON Ping / Keepalive over WebSocket
             elif message.get("text"):
                 try:
                     payload = json.loads(message["text"])
                 except Exception:
                     continue
 
-                msg_type = payload.get("type")
-                if msg_type == "ping":
+                if payload.get("type") == "ping":
                     await websocket.send_json({"type": "pong", "ts": time.time()})
-                elif msg_type == "move":
-                    direction = payload.get("direction", "STOP")
-                    speed = float(payload.get("speed", 0.6))
-                    loc_update = update_robot_location_from_action(
-                        robot_id=robot_id,
-                        action=direction,
-                        speed_mps=speed,
-                        db=db,
-                        mission_id=mission_id,
-                        step_dt=1.0,
-                        instruction_note=f"Manual: {direction}",
-                    )
-                    await websocket.send_json({
-                        "type": "location_update",
-                        "location_update": loc_update,
-                    })
     except WebSocketDisconnect:
         print(f"[WebSocket /ws/vision] Disconnected: robot_id={robot_id}")
     except Exception as e:
