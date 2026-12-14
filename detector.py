@@ -46,12 +46,15 @@ MAX_DETECTION_DISTANCE_M = 2.0
 
 
 class VisionDetector:
+    """Runs offline YOLOv8n obstacle detection, estimates distance within 2m, and suggests safe steering."""
     def __init__(self, model_name: str = "yolov8n.onnx"):
+        """Initializes the detector and loads the ONNX/PyTorch YOLO model."""
         self.model_name = model_name
         self.model = None
         self._load_model()
 
     def _load_model(self):
+        """Loads the local ONNX CPU model first (or falls back to PyTorch weights)."""
         if YOLO is not None:
             try:
                 base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -77,6 +80,7 @@ class VisionDetector:
             print("[VisionDetector] ultralytics package not installed yet.")
 
     def estimate_distance(self, object_class: str, box_height_px: float) -> float:
+        """Estimates distance in meters using the object's real height and pixel height."""
         if box_height_px <= 0:
             return 9.9
         real_height = KNOWN_HEIGHTS.get(object_class.lower(), 0.9)

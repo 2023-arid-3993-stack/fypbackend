@@ -4,6 +4,7 @@ from sqlalchemy.orm import relationship
 from database import Base
 
 class Building(Base):
+    """Stores campus building names (top level of the indoor map hierarchy)."""
     __tablename__ = "building"
     building_id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(100), nullable=False)
@@ -12,6 +13,7 @@ class Building(Base):
     floors = relationship("Floor", back_populates="building", cascade="all, delete-orphan")
 
 class Floor(Base):
+    """Stores floors inside a building (for example, Ground Floor)."""
     __tablename__ = "floor"
     floor_id = Column(Integer, primary_key=True, autoincrement=True)
     building_id = Column(Integer, ForeignKey("building.building_id", ondelete="CASCADE"), nullable=False)
@@ -26,6 +28,7 @@ class Floor(Base):
     locations = relationship("Location", back_populates="floor")
 
 class Location(Base):
+    """Stores saved indoor rooms, labs, offices, and landmarks for navigation and OCR matching."""
     __tablename__ = "location"
     location_id = Column(Integer, primary_key=True, autoincrement=True)
     floor_id = Column(Integer, ForeignKey("floor.floor_id"), nullable=False)
@@ -37,6 +40,7 @@ class Location(Base):
     floor = relationship("Floor", back_populates="locations")
 
 class LocationAdjacency(Base):
+    """Links two neighboring locations by type (ROOM or LT) and side (LEFT or RIGHT)."""
     __tablename__ = "location_adjacency"
     location_id = Column(Integer, ForeignKey("location.location_id", ondelete="CASCADE"), primary_key=True)
     adjacent_location_id = Column(Integer, ForeignKey("location.location_id"), primary_key=True)
@@ -50,6 +54,7 @@ class LocationAdjacency(Base):
     )
 
 class Robot(Base):
+    """Stores each robot car's hardware info, availability status, battery, and live location."""
     __tablename__ = "robot"
     robot_id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(100), nullable=False)
@@ -69,6 +74,7 @@ class Robot(Base):
     detections = relationship("Detection", back_populates="robot")
 
 class RobotSettings(Base):
+    """Stores per-robot vision, speed limit, obstacle avoidance, and OCR toggle settings."""
     __tablename__ = "robot_settings"
     robot_id = Column(Integer, ForeignKey("robot.robot_id", ondelete="CASCADE"), primary_key=True)
     max_speed_mps = Column(Numeric(4, 2), nullable=False, default=1.20)
@@ -81,6 +87,7 @@ class RobotSettings(Base):
     robot = relationship("Robot", back_populates="settings")
 
 class Mission(Base):
+    """Stores each autonomous delivery/navigation trip from pickup to drop location."""
     __tablename__ = "mission"
     mission_id = Column(Integer, primary_key=True, autoincrement=True)
     robot_id = Column(Integer, ForeignKey("robot.robot_id"), nullable=False)
@@ -102,6 +109,7 @@ class Mission(Base):
     tracks = relationship("MissionTrack", back_populates="mission", cascade="all, delete-orphan")
 
 class MissionTrack(Base):
+    """Stores step-by-step live checkpoints, speed, distance, and ETA during a mission."""
     __tablename__ = "mission_track"
     track_id = Column(BigInteger, primary_key=True, autoincrement=True)
     mission_id = Column(Integer, ForeignKey("mission.mission_id", ondelete="CASCADE"), nullable=False)
@@ -117,6 +125,7 @@ class MissionTrack(Base):
     detections = relationship("Detection", back_populates="mission_track")
 
 class Detection(Base):
+    """Logs AI obstacle detections and OCR sign matches linked to a robot and mission_track."""
     __tablename__ = "detection"
     detection_id = Column(BigInteger, primary_key=True, autoincrement=True)
     robot_id = Column(Integer, ForeignKey("robot.robot_id"), nullable=False)
@@ -136,6 +145,7 @@ class Detection(Base):
     mission_track = relationship("MissionTrack", back_populates="detections")
 
 class ControlSession(Base):
+    """Tracks the control mode (AUTO/MANUAL), speed, Wi-Fi signal, and stop status for a mission."""
     __tablename__ = "control_session"
     session_id = Column(BigInteger, primary_key=True, autoincrement=True)
     robot_id = Column(Integer, ForeignKey("robot.robot_id"), nullable=False)

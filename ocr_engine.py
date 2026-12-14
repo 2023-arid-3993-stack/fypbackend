@@ -31,6 +31,7 @@ def _normalize_compact(text: str) -> str:
 
 
 def _digits_in(text: str) -> List[str]:
+    """Extracts number tokens from text so Lab 4 does not mistakenly match Lab 3 or Lab 5."""
     return re.findall(r"\d+", text or "")
 
 
@@ -179,6 +180,7 @@ class LocationOCREngine:
             print("[LocationOCREngine] Warning: rapidocr_onnxruntime not installed.")
 
     def set_locations_cache(self, locations: List[Dict[str, Any]]):
+        """Updates the in-memory list of database locations used by the OCR worker."""
         with self._lock:
             self._cached_locations = list(locations)
 
@@ -206,6 +208,7 @@ class LocationOCREngine:
         t.start()
 
     def _run_ocr_worker(self, frame: np.ndarray):
+        """Background worker that reads text from a frame, matches DB locations, and fires the callback."""
         try:
             raw_items = self.detect_texts(frame)
             with self._lock:
@@ -248,6 +251,7 @@ class LocationOCREngine:
                 self._worker_busy = False
 
     def detect_texts(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+        """Runs RapidOCR on an image frame and returns each detected text with its bounding box."""
         if self.engine is None or frame is None:
             return []
         res, _ = self.engine(frame, use_cls=False)
@@ -292,12 +296,14 @@ class LocationOCREngine:
         return None
 
     def reset_recent(self):
+        """Clears the cached OCR match so a newly started mission waits for fresh camera signs."""
         with self._lock:
             self._latest_ocr_result = None
             self._latest_raw_texts = []
             self._latest_result_ts = 0.0
 
     def get_recent_ocr_result(self, ttl_sec: float = 3.0) -> Optional[Dict[str, Any]]:
+        """Returns the latest OCR result if it was detected within the last few seconds."""
         with self._lock:
             if self._latest_ocr_result and (time.time() - self._latest_result_ts) <= ttl_sec:
                 return dict(self._latest_ocr_result)
@@ -305,6 +311,7 @@ class LocationOCREngine:
 
     @staticmethod
     def draw_ocr_overlay(frame: np.ndarray, ocr_result: Optional[Dict[str, Any]]) -> np.ndarray:
+        """Draws a bounding box and matched location label onto the video frame."""
         if not ocr_result or not ocr_result.get("bbox"):
             return frame
         x1, y1, x2, y2 = [int(v) for v in ocr_result["bbox"]]

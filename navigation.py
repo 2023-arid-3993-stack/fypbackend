@@ -4,10 +4,12 @@ from sqlalchemy.orm import Session
 from models import Location, LocationAdjacency
 
 class CampusNavigator:
+    """Finds shortest indoor walking paths between locations using the location_adjacency graph."""
     def __init__(self, db: Session):
         self.db = db
 
     def build_graph(self) -> Dict[int, List[int]]:
+        """Loads all location_adjacency edges into an adjacency list for graph search."""
         adj_records = self.db.query(LocationAdjacency).all()
         graph: Dict[int, List[int]] = {}
         for r in adj_records:
@@ -17,6 +19,7 @@ class CampusNavigator:
         return graph
 
     def find_shortest_path(self, start_id: int, goal_id: int) -> Optional[List[int]]:
+        """Runs Breadth-First Search (BFS) to find the shortest list of location IDs from start to goal."""
         if start_id == goal_id:
             return [start_id]
 
@@ -38,6 +41,7 @@ class CampusNavigator:
         return None
 
     def get_route_details(self, start_id: int, goal_id: int) -> Dict:
+        """Builds full step names, estimated total distance, and ETA for the planned route."""
         path_ids = self.find_shortest_path(start_id, goal_id)
         if not path_ids:
             # Fallback path if graph has isolated nodes

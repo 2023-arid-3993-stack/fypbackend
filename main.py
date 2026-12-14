@@ -16,7 +16,7 @@ from database import engine, get_db, Base, SessionLocal
 from models import (
     Building, Floor, Location, LocationAdjacency,
     Robot, RobotSettings, Mission, MissionTrack,
-    Detection
+    Detection, ControlSession
 )
 from detector import VisionDetector
 from ocr_engine import LocationOCREngine
@@ -47,6 +47,7 @@ _locations_cache: Dict[str, Any] = {"items": [], "loaded_at": 0.0}
 
 
 def get_cached_db_locations(db: Session, force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Reads all saved locations from MySQL and caches them in memory for 5 seconds so OCR stays fast."""
     now = time.time()
     if force_refresh or not _locations_cache["items"] or (now - _locations_cache["loaded_at"]) >= 5.0:
         try:
@@ -66,6 +67,7 @@ def get_cached_db_locations(db: Session, force_refresh: bool = False) -> List[Di
 
 
 def is_door_ocr_enabled(robot_id: int, db: Session) -> bool:
+    """Checks the robot_settings table to see if OCR door/sign reading is turned on."""
     try:
         s = db.query(RobotSettings).filter(RobotSettings.robot_id == robot_id).first()
         if s is not None:
@@ -93,6 +95,7 @@ robot_live_state: Dict[int, Dict[str, Any]] = {}
 
 
 def get_or_init_robot_state(robot_id: int, db: Session) -> Dict[str, Any]:
+    """Gets the robot's live tracking state from memory, or loads its starting info from MySQL."""
     if robot_id not in robot_live_state:
         loc_id = None
         loc_name = "Lab 7 (Docking Bay)"
@@ -134,12 +137,27 @@ def get_or_init_robot_state(robot_id: int, db: Session) -> Dict[str, Any]:
 
 
 def _latest_mission_track_id(mission_id: Optional[int], db: Session) -> Optional[int]:
+    """Returns the latest mission_track ID for the active mission so detections link to it."""
     if mission_id is None:
         return None
     row = db.query(MissionTrack.track_id).filter(
         MissionTrack.mission_id == mission_id
     ).order_by(MissionTrack.track_id.desc()).first()
     return row[0] if row else None
+
+
+def _close_mission_control_sessions(mission_id: Optional[int], db: Session, emergency_stop: bool = False):
+    """Closes any open control_session row when a mission completes or is stopped."""
+    if mission_id is None:
+        return
+    open_sessions = db.query(ControlSession).filter(
+        ControlSession.mission_id == mission_id,
+        ControlSession.ended_at.is_(None),
+    ).all()
+    for cs in open_sessions:
+        cs.speed_mps = 0.0
+        cs.emergency_stop = emergency_stop
+        cs.ended_at = datetime.utcnow()
 
 
 def apply_ocr_location_update(
@@ -238,6 +256,7 @@ def apply_ocr_location_update(
                             guidance_cmd="STOP",
                             detected_at=datetime.utcnow(),
                         ))
+                        _close_mission_control_sessions(mission_id, db, emergency_stop=False)
                         db.commit()
                         return {
                             "robot_id": robot_id,
@@ -653,6 +672,7 @@ class CameraSourceConfig(BaseModel):
 # --- Database Seeder Utility ---
 @app.on_event("startup")
 def startup_db_check():
+    """Creates database tables if missing and inserts default campus data on first run."""
     # Ensure tables exist
     try:
         Base.metadata.create_all(bind=engine)
@@ -744,6 +764,7 @@ def startup_db_check():
 # --- Screen 01 & 02: Fleet Selection ---
 @app.get("/api/robots")
 def get_robots(db: Session = Depends(get_db)):
+    """Returns all robots with live status and current location for the fleet screen."""
     # Auto-reconcile: If a robot is marked BUSY but has no active mission, return it to AVAILABLE
     try:
         active_robot_ids = [m.robot_id for m in db.query(Mission).filter(Mission.status == "IN_MISSION").all()]
@@ -773,6 +794,7 @@ def get_robots(db: Session = Depends(get_db)):
 
 @app.post("/api/robots/{robot_id}/connect")
 def connect_robot(robot_id: int, db: Session = Depends(get_db)):
+    """Connects the mobile app to an available robot and initializes its live state."""
     robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
     if not robot:
         raise HTTPException(status_code=404, detail="Robot not found")
@@ -801,6 +823,7 @@ def connect_robot(robot_id: int, db: Session = Depends(get_db)):
 
 @app.post("/api/robots/{robot_id}/release")
 def release_robot(robot_id: int, db: Session = Depends(get_db)):
+    """Frees a busy robot back to AVAILABLE and cancels any unfinished mission."""
     robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
     if not robot:
         raise HTTPException(status_code=404, detail="Robot not found")
@@ -815,6 +838,7 @@ def release_robot(robot_id: int, db: Session = Depends(get_db)):
 
 @app.get("/api/robots/{robot_id}")
 def get_robot_details(robot_id: int, db: Session = Depends(get_db)):
+    """Returns a robot's current location, battery, status, and saved settings."""
     robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
     if not robot:
         raise HTTPException(status_code=404, detail="Robot not found")
@@ -838,6 +862,7 @@ def get_robot_details(robot_id: int, db: Session = Depends(get_db)):
 
 # --- Screen 03 & 04 & 10 & 11: Locations & Directory ---
 def _serialize_location_adjacencies(loc_id: int, db: Session) -> Dict[str, Any]:
+    """Formats connected ROOM and LT neighbors (with LEFT/RIGHT side) for one location."""
     adj_records = db.query(LocationAdjacency).filter(LocationAdjacency.location_id == loc_id).all()
     adj_ids = [a.adjacent_location_id for a in adj_records]
     adj_map = {
@@ -872,6 +897,7 @@ def _serialize_location_adjacencies(loc_id: int, db: Session) -> Dict[str, Any]:
 
 @app.get("/api/locations")
 def get_locations(floor_id: Optional[int] = None, db: Session = Depends(get_db)):
+    """Lists all saved indoor locations along with their connected rooms and LT landmarks."""
     query = db.query(Location)
     if floor_id:
         query = query.filter(Location.floor_id == floor_id)
@@ -893,6 +919,7 @@ def get_locations(floor_id: Optional[int] = None, db: Session = Depends(get_db))
 
 @app.get("/api/locations/{location_id}")
 def get_location_detail(location_id: int, db: Session = Depends(get_db)):
+    """Returns full details and side-aware connections for a single location."""
     loc = db.query(Location).filter(Location.location_id == location_id).first()
     if not loc:
         raise HTTPException(status_code=404, detail="Location not found")
@@ -909,8 +936,9 @@ def get_location_detail(location_id: int, db: Session = Depends(get_db)):
     }
 
 # --- Screen 12: Add Location ---
-@app.post("/api/locations/add")
+@app.put("/api/locations/add")
 def add_location(payload: LocationCreate, db: Session = Depends(get_db)):
+    """Saves a new indoor location and creates two-way LEFT/RIGHT links in location_adjacency."""
     new_loc = Location(
         name=payload.name.strip(),
         floor_id=payload.floor_id,
@@ -969,6 +997,7 @@ def add_location(payload: LocationCreate, db: Session = Depends(get_db)):
 
 @app.get("/api/robots/{robot_id}/location")
 def get_robot_location(robot_id: int, db: Session = Depends(get_db)):
+    """Returns the robot's live coordinates, current room name, and latest OCR lock."""
     state = get_or_init_robot_state(robot_id, db)
     return {
         "robot_id": robot_id,
@@ -987,12 +1016,14 @@ def get_robot_location(robot_id: int, db: Session = Depends(get_db)):
 # --- Screen 06 & 07: Autonomous Missions ---
 @app.post("/api/missions/plan")
 def plan_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
+    """Finds the shortest corridor route and ETA between pickup and drop locations."""
     nav = CampusNavigator(db)
     route = nav.get_route_details(req.pickup_location_id, req.drop_location_id)
     return route
 
 @app.post("/api/missions/start")
 def start_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
+    """Creates a new mission, initial mission_track, and control_session, then marks robot BUSY."""
     nav = CampusNavigator(db)
     route = nav.get_route_details(req.pickup_location_id, req.drop_location_id)
 
@@ -1023,6 +1054,18 @@ def start_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
         eta_seconds=route["eta_seconds"]
     )
     db.add(track)
+
+    # Create a control_session record for this mission so mission history shows session telemetry
+    control_session = ControlSession(
+        robot_id=req.robot_id,
+        mission_id=mission.mission_id,
+        mode=req.mode or "AUTO",
+        speed_mps=0.60,
+        wifi_signal_pct=92,
+        emergency_stop=False,
+        started_at=datetime.utcnow(),
+    )
+    db.add(control_session)
 
     # Update robot status to BUSY & initialize live mission OCR state
     robot = db.query(Robot).filter(Robot.robot_id == req.robot_id).first()
@@ -1055,6 +1098,7 @@ def start_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
 
 @app.get("/api/missions/{mission_id}/live")
 def get_mission_live(mission_id: int, db: Session = Depends(get_db)):
+    """Returns live mission telemetry, route progress, OCR status, and latest detection info."""
     mission = db.query(Mission).filter(Mission.mission_id == mission_id).first()
     if not mission:
         raise HTTPException(status_code=404, detail="Mission not found")
@@ -1087,6 +1131,7 @@ def get_mission_live(mission_id: int, db: Session = Depends(get_db)):
 # --- Screen 07: Complete or Abort Mission ---
 @app.post("/api/missions/{mission_id}/complete")
 def complete_mission(mission_id: int, req: MissionCompleteRequest = MissionCompleteRequest(), db: Session = Depends(get_db)):
+    """Marks a mission as SUCCESS or STOPPED, closes its control_session, and frees the robot."""
     mission = db.query(Mission).filter(Mission.mission_id == mission_id).first()
     if not mission:
         raise HTTPException(status_code=404, detail="Mission not found")
@@ -1108,6 +1153,9 @@ def complete_mission(mission_id: int, req: MissionCompleteRequest = MissionCompl
         state["mission_status"] = req.status
         state["last_action"] = "STOP"
 
+    # Close open control_session rows for this mission
+    _close_mission_control_sessions(mission_id, db, emergency_stop=(req.status != "SUCCESS"))
+
     db.commit()
     return {
         "status": "MISSION_COMPLETED",
@@ -1119,6 +1167,7 @@ def complete_mission(mission_id: int, req: MissionCompleteRequest = MissionCompl
 # --- Screen 08: Mission History ---
 @app.get("/api/missions/history")
 def get_mission_history(db: Session = Depends(get_db)):
+    """Returns the latest 30 missions with summary stats and counts from mission_track, detection, and control_session."""
     missions = db.query(Mission).order_by(Mission.created_at.desc()).limit(30).all()
     items = []
     total_dist = 0
@@ -1139,15 +1188,30 @@ def get_mission_history(db: Session = Depends(get_db)):
         else:
             time_str = f"{m.created_at.strftime('%b %d · %H:%M')}"
 
+        track_ids = [
+            tid for (tid,) in db.query(MissionTrack.track_id).filter(MissionTrack.mission_id == m.mission_id).all()
+        ]
+        det_count = (
+            db.query(Detection).filter(Detection.track_id.in_(track_ids)).count()
+            if track_ids else 0
+        )
+        session_count = db.query(ControlSession).filter(ControlSession.mission_id == m.mission_id).count()
+
         items.append({
             "mission_id": m.mission_id,
+            "robot_id": m.robot_id,
+            "robot_name": m.robot.name if m.robot else f"Robot {m.robot_id}",
             "pickup": m.pickup_location.name if m.pickup_location else f"Location {m.pickup_location_id}",
             "drop": m.drop_location.name if m.drop_location else f"Location {m.drop_location_id}",
+            "mode": m.mode,
             "status": m.status,
             "distance_m": dist,
             "duration": dur_str,
             "time_ago": time_str,
-            "note": "Corridor route" if m.status == "SUCCESS" else "Stopped for obstacle"
+            "note": "Corridor route" if m.status == "SUCCESS" else "Stopped for obstacle",
+            "track_count": len(track_ids),
+            "detection_count": det_count,
+            "session_count": session_count,
         })
 
     total_m = len(missions)
@@ -1162,9 +1226,104 @@ def get_mission_history(db: Session = Depends(get_db)):
         "missions": items
     }
 
+
+@app.get("/api/missions/{mission_id}/details")
+def get_mission_details(mission_id: int, db: Session = Depends(get_db)):
+    """Returns all control_session, mission_track, and detection records related to a selected mission."""
+    mission = db.query(Mission).filter(Mission.mission_id == mission_id).first()
+    if not mission:
+        raise HTTPException(status_code=404, detail="Mission not found")
+
+    # 1. Fetch control_session records for this mission
+    sessions_db = db.query(ControlSession).filter(
+        ControlSession.mission_id == mission_id
+    ).order_by(ControlSession.started_at.desc()).all()
+
+    control_sessions = [
+        {
+            "session_id": cs.session_id,
+            "mode": cs.mode,
+            "speed_mps": float(cs.speed_mps) if cs.speed_mps is not None else 0.60,
+            "wifi_signal_pct": cs.wifi_signal_pct if cs.wifi_signal_pct is not None else 90,
+            "emergency_stop": bool(cs.emergency_stop),
+            "started_at": cs.started_at.strftime("%Y-%m-%d %H:%M:%S") if cs.started_at else None,
+            "ended_at": cs.ended_at.strftime("%Y-%m-%d %H:%M:%S") if cs.ended_at else "Active",
+        }
+        for cs in sessions_db
+    ]
+
+    # 2. Fetch mission_track checkpoints chronologically
+    tracks_db = db.query(MissionTrack).filter(
+        MissionTrack.mission_id == mission_id
+    ).order_by(MissionTrack.recorded_at.asc(), MissionTrack.track_id.asc()).all()
+
+    track_ids = [t.track_id for t in tracks_db]
+    mission_tracks = [
+        {
+            "track_id": t.track_id,
+            "location_id": t.location_id,
+            "location_name": t.location.name if t.location else "Unknown",
+            "position_note": t.position_note or "In transit",
+            "distance_so_far_m": t.distance_so_far_m or 0,
+            "speed_mps": float(t.speed_mps) if t.speed_mps is not None else 0.0,
+            "eta_seconds": t.eta_seconds or 0,
+            "recorded_at": t.recorded_at.strftime("%H:%M:%S") if t.recorded_at else "",
+        }
+        for t in tracks_db
+    ]
+
+    # 3. Fetch detection logs linked via track_id to this mission's tracks
+    detections_db = (
+        db.query(Detection)
+        .filter(Detection.track_id.in_(track_ids))
+        .order_by(Detection.detected_at.desc(), Detection.detection_id.desc())
+        .limit(60)
+        .all()
+        if track_ids else []
+    )
+    detections = [
+        {
+            "detection_id": d.detection_id,
+            "track_id": d.track_id,
+            "object_class": d.object_class,
+            "label_text": d.label_text or "",
+            "confidence_pct": d.confidence_pct or 0,
+            "distance_m": float(d.distance_m) if d.distance_m is not None else None,
+            "guidance_cmd": d.guidance_cmd or "MOVE FORWARD",
+            "detected_at": d.detected_at.strftime("%H:%M:%S") if d.detected_at else "",
+        }
+        for d in detections_db
+    ]
+
+    dur_str = f"{mission.duration_s // 60}m {mission.duration_s % 60}s" if mission.duration_s else "0m 0s"
+    return {
+        "mission": {
+            "mission_id": mission.mission_id,
+            "robot_id": mission.robot_id,
+            "robot_name": mission.robot.name if mission.robot else f"Robot {mission.robot_id}",
+            "pickup": mission.pickup_location.name if mission.pickup_location else f"Location {mission.pickup_location_id}",
+            "drop": mission.drop_location.name if mission.drop_location else f"Location {mission.drop_location_id}",
+            "mode": mission.mode,
+            "status": mission.status,
+            "distance_m": mission.distance_m or 0,
+            "duration": dur_str,
+            "started_at": mission.started_at.strftime("%Y-%m-%d %H:%M") if mission.started_at else "",
+            "completed_at": mission.completed_at.strftime("%Y-%m-%d %H:%M") if mission.completed_at else "Ongoing",
+        },
+        "control_sessions": control_sessions,
+        "mission_tracks": mission_tracks,
+        "detections": detections,
+        "counts": {
+            "sessions": len(control_sessions),
+            "tracks": len(mission_tracks),
+            "detections": len(detections),
+        },
+    }
+
 # --- Screen 09: Settings ---
 @app.put("/api/robots/{robot_id}/settings")
 def update_settings(robot_id: int, req: SettingsUpdateRequest, db: Session = Depends(get_db)):
+    """Saves updated speed, YOLO detection, obstacle avoidance, and OCR settings for a robot."""
     settings = db.query(RobotSettings).filter(RobotSettings.robot_id == robot_id).first()
     if not settings:
         settings = RobotSettings(robot_id=robot_id)
@@ -1187,6 +1346,7 @@ def update_settings(robot_id: int, req: SettingsUpdateRequest, db: Session = Dep
 # --- Video Streaming & Mobile Camera Feed Handling ---
 @app.post("/api/video/config")
 def config_camera_source(cfg: CameraSourceConfig):
+    """Changes the optional OpenCV webcam or IP camera URL used by the MJPEG feed."""
     global camera_source, cap
     camera_source = int(cfg.source) if cfg.source.isdigit() else cfg.source
     if cap is not None and cap.isOpened():
@@ -1404,6 +1564,7 @@ async def websocket_vision_stream(
 
 
 def generate_video_stream():
+    """Streams continuous JPEG frames for the MJPEG robot feed endpoint."""
     global cap, latest_frame, latest_detection_summary, camera_source
     while True:
         annotated_frame = None
@@ -1452,6 +1613,7 @@ def video_feed():
 
 @app.get("/api/detections/latest")
 def get_latest_detections():
+    """Returns the latest obstacle detection and navigation recommendation summary."""
     return latest_detection_summary
 
 if __name__ == "__main__":
