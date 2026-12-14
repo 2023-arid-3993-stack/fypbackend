@@ -98,7 +98,7 @@ def get_or_init_robot_state(robot_id: int, db: Session) -> Dict[str, Any]:
     """Gets the robot's live tracking state from memory, or loads its starting info from MySQL."""
     if robot_id not in robot_live_state:
         loc_id = None
-        loc_name = "Lab 7 (Docking Bay)"
+        loc_name = "Unknown"
         try:
             robot = db.query(Robot).filter(Robot.robot_id == robot_id).first()
             if robot:
@@ -779,6 +779,11 @@ def get_robots(db: Session = Depends(get_db)):
     result = []
     for r in robots:
         loc_name = r.current_location.name if r.current_location else "In Transit"
+        floor_name = (
+            r.current_location.floor.name
+            if (r.current_location and r.current_location.floor)
+            else "Unknown"
+        )
         result.append({
             "robot_id": r.robot_id,
             "name": r.name,
@@ -788,7 +793,8 @@ def get_robots(db: Session = Depends(get_db)):
             "status": r.status,
             "battery_pct": r.battery_pct,
             "current_location_id": r.current_location_id,
-            "current_location_name": loc_name
+            "current_location_name": loc_name,
+            "current_floor_name": floor_name,
         })
     return result
 
@@ -806,6 +812,11 @@ def connect_robot(robot_id: int, db: Session = Depends(get_db)):
     get_or_init_robot_state(robot_id, db)
 
     loc_name = robot.current_location.name if robot.current_location else "In Transit"
+    floor_name = (
+        robot.current_location.floor.name
+        if (robot.current_location and robot.current_location.floor)
+        else "Unknown"
+    )
     return {
         "status": "CONNECTED",
         "robot": {
@@ -818,6 +829,7 @@ def connect_robot(robot_id: int, db: Session = Depends(get_db)):
             "battery_pct": robot.battery_pct,
             "current_location_id": robot.current_location_id,
             "current_location_name": loc_name,
+            "current_floor_name": floor_name,
         },
     }
 
@@ -843,6 +855,11 @@ def get_robot_details(robot_id: int, db: Session = Depends(get_db)):
     if not robot:
         raise HTTPException(status_code=404, detail="Robot not found")
     settings = db.query(RobotSettings).filter(RobotSettings.robot_id == robot_id).first()
+    floor_name = (
+        robot.current_location.floor.name
+        if (robot.current_location and robot.current_location.floor)
+        else "Unknown"
+    )
     return {
         "robot_id": robot.robot_id,
         "name": robot.name,
@@ -851,6 +868,7 @@ def get_robot_details(robot_id: int, db: Session = Depends(get_db)):
         "hardware": robot.hardware,
         "firmware_version": robot.firmware_version,
         "location": robot.current_location.name if robot.current_location else "Unknown",
+        "floor_name": floor_name,
         "settings": {
             "max_speed_mps": float(settings.max_speed_mps) if settings else 1.20,
             "object_detection_enabled": settings.object_detection_enabled if settings else True,
@@ -895,6 +913,35 @@ def _serialize_location_adjacencies(loc_id: int, db: Session) -> Dict[str, Any]:
     }
 
 
+@app.get("/api/floors")
+def get_floors(db: Session = Depends(get_db)):
+    """Returns all floors from the database ordered by floor number."""
+    floors = db.query(Floor).order_by(Floor.floor_number.asc(), Floor.floor_id.asc()).all()
+    return [
+        {
+            "floor_id": f.floor_id,
+            "building_id": f.building_id,
+            "building_name": f.building.name if f.building else None,
+            "floor_number": f.floor_number,
+            "name": f.name,
+        }
+        for f in floors
+    ]
+
+
+@app.get("/api/locations/types")
+def get_location_types(db: Session = Depends(get_db)):
+    """Returns supported indoor location types combining database types and campus categories."""
+    db_types = {
+        str(row[0]).strip().upper()
+        for row in db.query(Location.location_type).distinct().all()
+        if row[0]
+    }
+    base_types = {"LAB", "OFFICE", "ROOM", "LT", "STAIRS", "GATE"}
+    ordered = sorted(db_types | base_types)
+    return {"types": ordered}
+
+
 @app.get("/api/locations")
 def get_locations(floor_id: Optional[int] = None, db: Session = Depends(get_db)):
     """Lists all saved indoor locations along with their connected rooms and LT landmarks."""
@@ -908,7 +955,7 @@ def get_locations(floor_id: Optional[int] = None, db: Session = Depends(get_db))
         result.append({
             "location_id": loc.location_id,
             "floor_id": loc.floor_id,
-            "floor_name": loc.floor.name if loc.floor else "Ground Floor",
+            "floor_name": loc.floor.name if loc.floor else "Unknown",
             "name": loc.name,
             "location_type": loc.location_type,
             "adjacent_rooms": adj_info["rooms_text"],
@@ -928,7 +975,7 @@ def get_location_detail(location_id: int, db: Session = Depends(get_db)):
     return {
         "location_id": loc.location_id,
         "name": loc.name,
-        "floor": loc.floor.name if loc.floor else "Ground Floor",
+        "floor": loc.floor.name if loc.floor else "Unknown",
         "type": loc.location_type,
         "adjacent_rooms": adj_info["rooms_text"],
         "adjacent_paths": adj_info["lt_text"],
@@ -936,9 +983,14 @@ def get_location_detail(location_id: int, db: Session = Depends(get_db)):
     }
 
 # --- Screen 12: Add Location ---
+@app.post("/api/locations/add")
 @app.put("/api/locations/add")
 def add_location(payload: LocationCreate, db: Session = Depends(get_db)):
     """Saves a new indoor location and creates two-way LEFT/RIGHT links in location_adjacency."""
+    floor = db.query(Floor).filter(Floor.floor_id == payload.floor_id).first()
+    if not floor:
+        raise HTTPException(status_code=404, detail=f"Floor {payload.floor_id} not found")
+
     new_loc = Location(
         name=payload.name.strip(),
         floor_id=payload.floor_id,
@@ -1055,12 +1107,14 @@ def start_mission(req: MissionStartRequest, db: Session = Depends(get_db)):
     )
     db.add(track)
 
-    # Create a control_session record for this mission so mission history shows session telemetry
+    # Create a control_session record for this mission using robot settings or planned route speed
+    rs = db.query(RobotSettings).filter(RobotSettings.robot_id == req.robot_id).first()
+    session_speed = float(rs.max_speed_mps) if (rs and rs.max_speed_mps is not None) else float(route.get("avg_speed_mps", 0.60))
     control_session = ControlSession(
         robot_id=req.robot_id,
         mission_id=mission.mission_id,
         mode=req.mode or "AUTO",
-        speed_mps=0.60,
+        speed_mps=session_speed,
         wifi_signal_pct=92,
         emergency_stop=False,
         started_at=datetime.utcnow(),
@@ -1114,12 +1168,12 @@ def get_mission_live(mission_id: int, db: Session = Depends(get_db)):
         "mission_id": mission.mission_id,
         "robot_id": mission.robot_id,
         "status": mission.status,
-        "pickup": mission.pickup_location.name if mission.pickup_location else "Lab 7",
-        "drop": mission.drop_location.name if mission.drop_location else "Lab 3",
-        "total_distance_m": mission.distance_m or 70,
+        "pickup": mission.pickup_location.name if mission.pickup_location else f"Location {mission.pickup_location_id}",
+        "drop": mission.drop_location.name if mission.drop_location else f"Location {mission.drop_location_id}",
+        "total_distance_m": mission.distance_m or 0,
         "distance_so_far_m": last_track.distance_so_far_m if last_track else 0,
         "speed_mps": float(last_track.speed_mps) if last_track else 0.0,
-        "eta_seconds": last_track.eta_seconds if last_track else 116,
+        "eta_seconds": last_track.eta_seconds if last_track else (mission.duration_s or 0),
         "position_note": last_track.position_note if last_track else "Waiting for Start OCR",
         "pickup_verified": state.get("mission_pickup_started", False) if same_mission else (mission.status == "SUCCESS"),
         "mission_completed": mission.status == "SUCCESS",
@@ -1179,7 +1233,7 @@ def get_mission_history(db: Session = Depends(get_db)):
         if m.status == "SUCCESS":
             success_count += 1
 
-        dur_str = f"{m.duration_s // 60}m {m.duration_s % 60}s" if m.duration_s else "0m 45s"
+        dur_str = f"{m.duration_s // 60}m {m.duration_s % 60}s" if m.duration_s else "0m 0s"
         time_diff = (datetime.utcnow() - m.created_at).total_seconds()
         if time_diff < 3600:
             time_str = f"Just now ({int(time_diff // 60)}m ago)"
